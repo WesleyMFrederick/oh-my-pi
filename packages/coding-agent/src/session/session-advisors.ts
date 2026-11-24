@@ -2198,9 +2198,7 @@ export class SessionAdvisors {
 			advisor.recoveryRetries++;
 			return true;
 		}
-		// Timed transient errors already consume the provider-wait budget below.
-		const boundedRetry =
-			(cause.origin === "unknown" && !timedTransient) || (cause.origin === "harness" && cause.kind === "abort");
+		const boundedRetry = cause.origin === "unknown" || (cause.origin === "harness" && cause.kind === "abort");
 		if (boundedRetry && retrySettings.enabled && advisor.recoveryRetries < retrySettings.maxRetries) {
 			const delayMs = Math.max(retrySettings.baseDelayMs, retryAfterMs ?? 0);
 			if (retrySettings.maxDelayMs <= 0 || delayMs <= retrySettings.maxDelayMs) {

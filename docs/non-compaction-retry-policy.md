@@ -72,6 +72,8 @@ Non-retryable hard errors may consult a configured fallback chain when switching
 
 Model fallback additionally requires a non-harness cause. Turn/account rate limits (including Codex `turn_rate_limit_exceeded`), steering collisions, invalid-request HTTP 400s, unknown-model HTTP 404s, aborts, and WebSocket lifetime limits never switch models. Transient harness faults can retry the same model within the retry budget; deterministic faults or exhausted retries surface as `HarnessFaultNoFallback (<kind>)` and write `omp:model-switch-refused`. Usage limits, server errors, overload, capacity, payload rejection, refusals, and account-policy failures remain provider causes. Unknown causes must spend the same-model retry budget before switching.
 
+Explicit `usage_limit_reached` and `insufficient_quota` diagnostics take precedence over generic HTTP 429 rate-limit envelopes, including Anthropic `rate_limit_error`. Ordinary OpenAI account throttles remain harness faults. Advisor unknown failures spend the same-model retry budget even when they include a retry hint; their switch record is written only after that budget and an actual model change.
+
 Fallback events and persisted switch records carry the cause and originating trigger. A pending steer belongs to the failing turn even before delivery; advisor fallback records identify the advisor and must not be reported as the primary session's or a task child's own model switch.
 
 Malformed-function failures that cannot replay their committed text preserve the turn and append a corrective developer reminder, capped at three continuations per prompt. These terminal-stop continuations are separate from the standard retry lifecycle.

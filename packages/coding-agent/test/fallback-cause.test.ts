@@ -5,6 +5,22 @@ import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-h
 import { classifyFallbackCause } from "../src/session/fallback-cause";
 
 describe("fallback causes", () => {
+	it.each([
+		["openai", "429 Rate limit reached for gpt-4o: requests per minute", "harness", "rate_limit"],
+		["openai", '429 {"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}', "harness", "rate_limit"],
+		["openai", '429 {"error":{"code":"insufficient_quota","message":"Quota exhausted"}}', "provider", "usage_limit"],
+		[
+			"anthropic",
+			'429 {"error":{"type":"rate_limit_error","message":"usage_limit_reached"}}',
+			"provider",
+			"usage_limit",
+		],
+	] as const)("Given %s %s, When classified, Then %s/%s", (provider, errorMessage, origin, kind) => {
+		// Given a provider diagnostic, including explicit quota evidence inside a rate-limit envelope.
+		// When classification runs, then the specific evidence wins over the envelope.
+		expect(classifyFallbackCause({ provider, errorMessage } as AssistantMessage, 0)).toMatchObject({ origin, kind });
+	});
+
 	it("Given a rate-limit response tagged as quota, When classified, Then harness overload wins", () => {
 		const cause = classifyFallbackCause(
 			{

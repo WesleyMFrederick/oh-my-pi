@@ -7,14 +7,22 @@ export type FallbackCause = { origin: "harness" | "provider" | "unknown"; kind: 
 type Failure = { message: AssistantMessage; errorId: number; text: string; code?: string; status?: number };
 type Rule = { origin: FallbackCause["origin"]; kind: string; matches: (failure: Failure) => boolean };
 
-// Specific harness causes precede broad provider flags (notably Anthropic 429 usage flags).
+// Explicit quota evidence wins over throttle envelopes; broad usage flags do not.
 const RULES: readonly Rule[] = [
 	{ origin: "harness", kind: "steer_collision", matches: f => f.code === "unsupported_native_inflight_message" },
+	{
+		origin: "provider",
+		kind: "usage_limit",
+		matches: f => /usage.limit.reached|insufficient_quota/i.test(f.text),
+	},
 	{
 		origin: "harness",
 		kind: "rate_limit",
 		matches: f =>
 			f.code === "turn_rate_limit_exceeded" ||
+			(f.status === 429 &&
+				f.message.provider === "openai" &&
+				(f.code === "rate_limit_exceeded" || /rate.limit|too many requests/i.test(f.text))) ||
 			(f.status === 429 &&
 				f.message.provider === "openai-codex" &&
 				(f.code === undefined || f.code === "rate_limit_error" || f.code === "rate_limit_exceeded") &&

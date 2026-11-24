@@ -413,6 +413,53 @@ describe("AgentSession retry fallback", () => {
 		expect(getLastAssistantMessage(session).errorMessage).toContain(`HarnessFaultNoFallback (${kind}):`);
 		expect(retryEndEvents).toMatchObject([{ type: "auto_retry_end", success: false }]);
 	});
+	it("Given an OpenAI account throttle, When retries exhaust, Then no fallback is requested", async () => {
+		// Given one retry and a usable fallback.
+		const primary = getBundledModel("openai", "gpt-4o")!;
+		const fallback = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const calls: string[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				calls.push(model.id);
+				mock.push(
+					model.id === primary.id
+						? {
+								stopReason: "error",
+								errorMessage: "429 Rate limit reached for gpt-4o: requests per minute retry-after-ms=1",
+							}
+						: { content: ["Unexpected fallback"] },
+				);
+				return mock.stream(model, context, options);
+			},
+		});
+		const manager = SessionManager.inMemory();
+		session = new AgentSession({
+			agent,
+			sessionManager: manager,
+			modelRegistry,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 1,
+				"retry.fallbackChains": { default: [`${fallback.provider}/${fallback.id}`] },
+			}),
+		});
+		// When the account throttle exhausts the same-model budget.
+		await session.prompt("Test account throttle");
+		await session.waitForIdle();
+		// Then the model remains pinned and the refusal is persisted.
+		expect(calls).toEqual([primary.id, primary.id]);
+		expect(manager.getEntries().filter(entry => entry.type === "model_change")).toEqual([]);
+		expect(getLastAssistantMessage(session).errorMessage).toContain("HarnessFaultNoFallback (rate_limit)");
+		expect(
+			manager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType === "omp:model-switch-refused"),
+		).toMatchObject([{ data: { cause: { origin: "harness", kind: "rate_limit" } } }]);
+	});
 
 	it("Given pending steering, When the active request fails, Then emitted and persisted fallback context is steer", async () => {
 		// Given an in-flight request and steering that has not reached the provider.
@@ -2767,6 +2814,7 @@ describe("AgentSession retry fallback", () => {
 	for (const [failure, kind, retries, chainOwner] of [
 		["request_too_large: image count exceeds the limit of 20", "model_capacity_limit", 0, "advisor"],
 		["socket closed", "socket_closed", 1, "advisor"],
+		["socket closed retry-after-ms=10", "socket_closed", 1, "advisor"],
 		["503 Service Unavailable retry-after-ms=60000", "server_error", 0, "exact"],
 		["503 Service Unavailable retry-after-ms=60000", "server_error", 0, "provider"],
 	] as const) {
@@ -2829,6 +2877,13 @@ describe("AgentSession retry fallback", () => {
 				advisorStreamFn: (model, context, options) => {
 					const selector = `${model.provider}/${model.id}`;
 					requestedAdvisorModels.push(selector);
+					if (selector === advisorPrimarySelector && kind === "socket_closed") {
+						expect(
+							manager
+								.getEntries()
+								.filter(entry => entry.type === "custom" && entry.customType === "omp:advisor-model-switch"),
+						).toEqual([]);
+					}
 					if (selector === advisorPrimarySelector && recovered) {
 						advisorMock.push({ content: ["Advisor primary restored"] });
 						restored.resolve();
