@@ -418,7 +418,7 @@ describe("AgentSession retry fallback", () => {
 		const primary = getBundledModel("openai", "gpt-4o")!;
 		const fallback = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const calls: string[] = [];
-		const mock = createMockModel();
+		const mock = createMockModel({ provider: primary.provider });
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
 			initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -2916,6 +2916,9 @@ describe("AgentSession retry fallback", () => {
 				}
 			});
 
+			// Hold the cooldown clock until the test explicitly exercises restoration.
+			const now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now);
 			session.setAdvisorEnabled(true);
 			await session.prompt("Complete one primary turn");
 			await session.waitForIdle();
@@ -2972,7 +2975,7 @@ describe("AgentSession retry fallback", () => {
 			expect(manager.getEntries().filter(entry => entry.type === "model_change")).toEqual([]);
 			if (chainOwner !== "advisor") {
 				// External advisor identity must not overwrite the internal chain owner used to restore.
-				vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_001);
+				clock.mockReturnValue(now + 60_001);
 				await session.prompt("Review again after the advisor cooldown");
 				await session.waitForIdle();
 				await withTimeout(restored.promise, 2_000, "advisor did not restore its original model");
