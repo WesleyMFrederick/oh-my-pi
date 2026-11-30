@@ -207,9 +207,18 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	// retry/rotation classifiers and the user both see it (#19300).
 	const zeroLimitHeader = response.status === 429 ? getZeroRateLimitHeader(response.headers) : undefined;
 	if (zeroLimitHeader) message += ` ${AIError.formatZeroAllowanceNotice(zeroLimitHeader)}`;
-	// The daily remainder can disambiguate a 429 whose body covers both minute and daily windows.
-	if (response.status === 429 && response.headers.get("x-ratelimit-remaining-requests-day")?.trim() === "0") {
-		message += " (RPD limit reached; x-ratelimit-remaining-requests-day: 0)";
+	// A 429 can use the same body for a minute throttle and an exhausted daily allowance.
+	if (response.status === 429 && !zeroLimitHeader) {
+		const dailyRemaining = response.headers.get("x-ratelimit-remaining-requests-day")?.trim();
+		if (dailyRemaining === "0") {
+			message += " (RPD limit reached; x-ratelimit-remaining-requests-day: 0)";
+		} else if (
+			dailyRemaining !== undefined &&
+			/^[1-9]\d*$/.test(dailyRemaining) &&
+			response.headers.get("x-ratelimit-remaining-requests")?.trim() === "0"
+		) {
+			message += ` (x-ratelimit-remaining-requests: 0; x-ratelimit-remaining-requests-day: ${dailyRemaining})`;
+		}
 	}
 	return new AIError.OpenAIHttpError(message, captured, code);
 }

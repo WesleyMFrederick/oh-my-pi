@@ -21,6 +21,7 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -323,6 +324,8 @@ describe("AgentSession retry fallback", () => {
 		authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
 		authStorage.keys.setRuntime("devin", "devin-test-key");
 		authStorage.keys.setRuntime("openai-codex", "openai-codex-test-key");
+		authStorage.keys.setRuntime("groq", "groq-test-key");
+		authStorage.keys.setRuntime("moonshot", "moonshot-test-key");
 		sharedRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 	});
 
@@ -418,6 +421,54 @@ describe("AgentSession retry fallback", () => {
 		expect(getLastAssistantMessage(session).errorMessage).toContain(`HarnessFaultNoFallback (${kind}):`);
 		expect(retryEndEvents).toMatchObject([{ type: "auto_retry_end", success: false }]);
 	});
+	it.each([
+		["groq", "openai/gpt-oss-120b", "Rate limit reached for model on tokens per day (TPD): Limit 100000."],
+		["moonshot", "kimi-k2.7-code", "request reached organization TPD rate limit"],
+	] as const)("switches after %s returns a finalized daily token limit", async (provider, modelId, message) => {
+		const primary = getBundledModel(provider, modelId)!;
+		const fallback = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const error = await captureOpenAIHttpError(
+			new Response(JSON.stringify({ error: { message } }), { status: 429, headers: { "retry-after": "60" } }),
+		);
+		const failure = await AIError.finalize(error, {
+			api: primary.api,
+			provider,
+			model: modelId,
+			rawRequestDump: { api: primary.api, provider, model: modelId },
+			capturedErrorResponse: error.captured,
+		});
+		const calls: string[] = [];
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: model => {
+				calls.push(model.id);
+				return model.id === modelId
+					? finalizedErrorStream(model, failure)
+					: recoveredTextStream(model, "Recovered");
+			},
+		});
+		const manager = SessionManager.inMemory();
+		session = new AgentSession({
+			agent,
+			sessionManager: manager,
+			modelRegistry,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.maxDelayMs": 10,
+				"retry.fallbackChains": { default: [`${fallback.provider}/${fallback.id}`] },
+			}),
+		});
+
+		await session.prompt("Test finalized daily limit");
+		await session.waitForIdle();
+
+		expect(calls).toEqual([modelId, fallback.id]);
+		expect(manager.getEntries().filter(entry => entry.type === "model_change")).toMatchObject([
+			{ fallback: { cause: { origin: "provider", kind: "usage_limit" } } },
+		]);
+	});
+
 	it("Given an OpenAI account throttle, When retries exhaust, Then no fallback is requested", async () => {
 		// Given one retry and a usable fallback.
 		const primary = getBundledModel("openai", "gpt-4o")!;

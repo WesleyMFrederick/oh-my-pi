@@ -15,9 +15,11 @@ type Failure = {
 type Rule = { origin: FallbackCause["origin"]; kind: string; matches: (failure: Failure) => boolean };
 
 const QUOTA_CODE =
-	/\b(?:usage[_ -]limit[_ -]reached|usage_not_included|organization_usage_limit_exceeded|enforced_spend_limit_reached|exceeded_current_quota_error|quota_exceeded|service[_-]?quota[_-]?exceeded[_-]?exception|arrearage|not_enough_balance|account_overdue|coding_plan_(?:hour|week|month)_quota_exceeded)\b/i;
+	/\b(?:usage[_ -]limit[_ -]reached|usage_not_included|organization_usage_limit_exceeded|enforced_spend_limit_reached|exceeded_current_quota_error|quota_exceeded|service[_-]?quota[_-]?exceeded[_-]?exception|arrearage|not_enough_balance|account_overdue|coding_plan_(?:hour|week|month)_quota_exceeded|(?:free|pro)_user_usage_limit|usage_pricing_required_changeable)\b/i;
 const LONG_WINDOW_LIMIT =
 	/\bfree[-_ ]models[-_ ]per[-_ ]day\b|\bused up your daily free allocation\b|\b(?:[rt]pd|daily|weekly|monthly|per[-_ ]day)\b[^\n]{0,40}\b(?:limit|quota)\b[^\n]{0,40}\b(?:exceed\w*|reach\w*|exhaust\w*)\b|\b(?:quota|limit)\s+(?:exceeded|reached|exhausted)[:\s]+[rt]pd\b/i;
+const DAILY_LIMIT_REACHED =
+	/\b(?:rate limit (?:exceeded|reached|exhausted)[^\n]{0,160}\b(?:[rt]pd|(?:tokens|requests) per day)|(?:exceeded|reached|exhausted)[^\n]{0,40}\b[rt]pd (?:rate )?limit)\b/i;
 const THROTTLE_SIGNAL =
 	/\b(?:turn_rate_limit_exceeded|rate[_ -]limit(?:[_ -](?:error|exceeded|reached)(?:_error)?)?|rate[_ -]limited|too[_ -]?many[_ -]?requests|request[_ -]limit[_ -]exceeded|throttl(?:ed|ing)(?:[_ -]?(?:error|exception))?|slot_busy|ramp_limit_exceeded|in_flight_budget_exhausted)\b/i;
 // The shared parser also infers quota from account-rate wording and bare “exhausted”.
@@ -36,6 +38,7 @@ function classifyLimit(status: number | undefined, text: string): Failure["limit
 		/\bpayment required\b/i.test(text) ||
 		QUOTA_CODE.test(text) ||
 		LONG_WINDOW_LIMIT.test(text) ||
+		DAILY_LIMIT_REACHED.test(text) ||
 		/\b(?:you have reached your specified (?:workspace )?api usage limits|out of (?:extra )?usage|policy budget exceeded)\b/i.test(
 			text,
 		)
@@ -44,6 +47,13 @@ function classifyLimit(status: number | undefined, text: string): Failure["limit
 	}
 	if (status !== undefined && status !== 429 && status !== 403) return undefined;
 	if (!text) return status === 429 ? "throttle" : undefined;
+	// Some providers use insufficient_quota for both minute and daily windows.
+	if (
+		status === 429 &&
+		/\bx-ratelimit-remaining-requests:\s*0;\s*x-ratelimit-remaining-requests-day:\s*[1-9]\d*\b/i.test(text)
+	) {
+		return "throttle";
+	}
 
 	const reason = AIError.parseRateLimitReason(text, MODEL_FALLBACK_LIMIT_OPTIONS);
 	if (
@@ -69,6 +79,11 @@ function classifyLimit(status: number | undefined, text: string): Failure["limit
 // Explicit quota evidence wins over throttle envelopes; broad usage flags do not.
 const RULES: readonly Rule[] = [
 	{ origin: "harness", kind: "steer_collision", matches: f => f.code === "unsupported_native_inflight_message" },
+	{
+		origin: "harness",
+		kind: "authentication_required",
+		matches: f => f.status === 402 && /\bauthentication required\b/i.test(f.text),
+	},
 	{ origin: "provider", kind: "usage_limit", matches: f => f.limit === "quota" },
 	{ origin: "harness", kind: "rate_limit", matches: f => f.limit === "throttle" },
 	{

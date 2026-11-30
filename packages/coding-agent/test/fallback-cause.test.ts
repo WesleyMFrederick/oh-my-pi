@@ -193,27 +193,87 @@ describe("fallback causes", () => {
 		expect(cause).toMatchObject({ origin: "harness", kind: "rate_limit" });
 	});
 
+	async function classifyHttpFailure(
+		provider: AssistantMessage["provider"],
+		status: number,
+		body: unknown,
+		headers?: Record<string, string>,
+	) {
+		const api = "openai-completions";
+		const error = await captureOpenAIHttpError(new Response(JSON.stringify(body), { status, headers }));
+		const failure = await AIError.finalize(error, {
+			api,
+			provider,
+			rawRequestDump: { api, provider, model: "test-model" },
+			capturedErrorResponse: error.captured,
+		});
+		return classifyFallbackCause(
+			{ provider, errorStatus: failure.status, errorMessage: failure.message } as AssistantMessage,
+			failure.id,
+		);
+	}
+
 	it.each([
 		["0", "100", "harness", "rate_limit"],
 		["10", "0", "provider", "usage_limit"],
 	] as const)("classifies SambaNova 429 with %s RPM and %s RPD remaining as %s/%s", async (rpm, rpd, origin, kind) => {
-		const provider = "sambanova";
-		const error = await captureOpenAIHttpError(
-			new Response(JSON.stringify({ error: { code: "insufficient_quota", message: "Rate limit exceeded" } }), {
-				status: 429,
-				headers: {
-					"x-ratelimit-remaining-requests": rpm,
-					"x-ratelimit-remaining-requests-day": rpd,
-				},
-			}),
+		const cause = await classifyHttpFailure(
+			"sambanova",
+			429,
+			{ error: { code: "insufficient_quota", message: "Rate limit exceeded" } },
+			{ "x-ratelimit-remaining-requests": rpm, "x-ratelimit-remaining-requests-day": rpd },
 		);
-		const failure = await AIError.finalize(error, { api: "openai-completions", provider });
-		expect(
-			classifyFallbackCause(
-				{ provider, errorStatus: failure.status, errorMessage: failure.message } as AssistantMessage,
-				failure.id,
-			),
-		).toMatchObject({ origin, kind });
+		expect(cause).toMatchObject({ origin, kind });
+	});
+
+	it.each([
+		["groq", "Rate limit reached for model on tokens per day (TPD): Limit 100000, Used 99500, Requested 1000."],
+		["moonshot", "request reached organization TPD rate limit"],
+	] as const)(
+		"allows fallback for %s when the exhaustion verb precedes the daily window",
+		async (provider, message) => {
+			const cause = await classifyHttpFailure(provider, 429, { error: { type: "rate_limit_error", message } });
+			expect(cause).toMatchObject({ origin: "provider", kind: "usage_limit" });
+		},
+	);
+
+	it.each(["FREE_USER_USAGE_LIMIT", "PRO_USER_USAGE_LIMIT", "USAGE_PRICING_REQUIRED_CHANGEABLE"])(
+		"allows fallback for the Cursor plan gate %s",
+		code => {
+			const cause = classifyFallbackCause(
+				{
+					provider: "cursor",
+					errorStatus: 429,
+					errorMessage: `Cursor ${code}: Switch to a different model`,
+				} as AssistantMessage,
+				0,
+			);
+			expect(cause).toMatchObject({ origin: "provider", kind: "usage_limit" });
+		},
+	);
+
+	it("keeps Copilot's finalized 403 secondary rate limit on the pinned model", async () => {
+		const cause = await classifyHttpFailure(
+			"github-copilot",
+			403,
+			{ message: "You have exceeded a secondary rate limit" },
+			{ "retry-after": "1" },
+		);
+		expect(cause).toMatchObject({ origin: "harness", kind: "rate_limit" });
+	});
+
+	it("distinguishes Venice's finalized 402 authentication challenge from an exhausted balance", async () => {
+		const challenge = await classifyHttpFailure(
+			"venice",
+			402,
+			{ x402Version: 2, error: "Authentication required", accepts: [] },
+			{ "payment-required": "challenge" },
+		);
+		expect(challenge).toMatchObject({ origin: "harness", kind: "authentication_required" });
+		const balance = await classifyHttpFailure("venice", 402, {
+			error: "Insufficient USD or Diem balance to complete request.",
+		});
+		expect(balance).toMatchObject({ origin: "provider", kind: "usage_limit" });
 	});
 
 	it("Given a decorated error, When stable evidence exists, Then decoration does not change the cause", () => {

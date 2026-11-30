@@ -203,8 +203,8 @@ function withSuffix(message: string, captured: CapturedHttpErrorText): string {
  * Must run AFTER finalizeErrorMessage since it replaces the message entirely.
  *
  * 401 = token invalid/expired → credential removal is safe, prompt re-login.
- * 403 = token valid but access denied (plan, model policy, org restriction) →
- *       do NOT reuse the auth-failed string (which triggers credential removal).
+ * 403 = preserve explicit rate-limit diagnostics; otherwise explain the access
+ *       denial without triggering credential removal.
  * 400 is left verbatim: GitHub's body names the cause (`model_not_supported`,
  *       `model_not_available_for_integrator` with its `Available models` list)
  *       and a rewrite only hides it.
@@ -216,6 +216,9 @@ export function rewriteCopilotError(errorMessage: string, error: unknown, provid
 		return `GitHub Copilot authentication failed (HTTP 401). Your token may have been revoked. Please re-login with /login github-copilot`;
 	}
 	if (status === 403) {
+		if (/\b(?:rate[ _-]limit(?:[ _-](?:reached|exceeded|error))?|too many requests)\b/i.test(errorMessage)) {
+			return errorMessage;
+		}
 		return `GitHub Copilot access denied (HTTP 403). Your token is valid but the account may not have access to this model or feature. Check your Copilot plan or model policy settings. Business organizations can also restrict which clients may call the API: omp sends Copilot-Integration-Id copilot-chat by default (COPILOT_INTEGRATION_ID overrides it) and retries a denied default-identity request once as the Copilot CLI (copilot-developer-cli). If both identities are denied, ask your org admin to allow one of them; if you pinned an identity, try the other.`;
 	}
 	return errorMessage;
