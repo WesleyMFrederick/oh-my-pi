@@ -3196,7 +3196,7 @@ export class TurnRecovery {
 		// error instead, so the user tops up and the error frame's Retry
 		// re-attempts at once rather than idling in a retry the session cannot
 		// finish.
-		const billingCap = isBillingCapUsageLimit(message.errorStatus, errorMessage);
+		const billingCap = cause.kind !== "rate_limit" && isBillingCapUsageLimit(message.errorStatus, errorMessage);
 		const exceedsDelayCap = (waitMs: number): boolean => {
 			if (billingCap && !staleUsageLimit) return true;
 			const waitForUsageReset =

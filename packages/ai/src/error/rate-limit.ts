@@ -477,8 +477,14 @@ const OUT_OF_CREDIT_PATTERN = /\bout of credit|\badd (?:more )?credit|\btop ?up\
  *
  * A DashScope/Bailian per-minute token throttle and a concurrency cap wear
  * quota wording but are transient slots, so both stay out.
+ * A caller with short-window evidence can ignore the ambiguous
+ * `insufficient_quota` code while still checking explicit billing evidence.
  */
-export function isBillingCapUsageLimit(status: number | undefined, message: string | undefined): boolean {
+export function isBillingCapUsageLimit(
+	status: number | undefined,
+	message: string | undefined,
+	options?: { inferBillingFromInsufficientQuota?: boolean },
+): boolean {
 	if (message === undefined) return false;
 	if (isConcurrencyCapExclusion(status, message)) return false;
 	if (isDashScopeTokenLimitText(message)) return false;
@@ -490,7 +496,7 @@ export function isBillingCapUsageLimit(status: number | undefined, message: stri
 		PREPAID_BALANCE_EXHAUSTED_PATTERN.test(message) ||
 		SPEND_LIMIT_PATTERN.test(message) ||
 		ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(message) ||
-		/\binsufficient_quota\b/i.test(message) ||
+		(options?.inferBillingFromInsufficientQuota !== false && /\binsufficient_quota\b/i.test(message)) ||
 		ZERO_ALLOWANCE_PATTERN.test(message)
 	);
 }

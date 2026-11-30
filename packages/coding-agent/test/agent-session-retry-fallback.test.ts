@@ -326,6 +326,7 @@ describe("AgentSession retry fallback", () => {
 		authStorage.keys.setRuntime("openai-codex", "openai-codex-test-key");
 		authStorage.keys.setRuntime("groq", "groq-test-key");
 		authStorage.keys.setRuntime("moonshot", "moonshot-test-key");
+		authStorage.keys.setRuntime("sambanova", "sambanova-test-key");
 		sharedRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 	});
 
@@ -467,6 +468,66 @@ describe("AgentSession retry fallback", () => {
 		expect(manager.getEntries().filter(entry => entry.type === "model_change")).toMatchObject([
 			{ fallback: { cause: { origin: "provider", kind: "usage_limit" } } },
 		]);
+	});
+
+	it.each([
+		["retries a minute throttle on the pinned model", "Rate limit exceeded", false],
+		[
+			"switches on an explicit spending limit despite the minute headers",
+			"You have reached your spending limit",
+			true,
+		],
+		["switches on explicit balance exhaustion despite the minute headers", "Insufficient balance", true],
+	] as const)("SambaNova %s", async (_name, message, switches) => {
+		const primary = getBundledModel("sambanova", "gpt-oss-120b")!;
+		const fallback = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const error = await captureOpenAIHttpError(
+			new Response(JSON.stringify({ error: { message, code: "insufficient_quota" } }), {
+				status: 429,
+				headers: {
+					"retry-after-ms": "1",
+					"x-ratelimit-remaining-requests": "0",
+					"x-ratelimit-remaining-requests-day": "100",
+				},
+			}),
+		);
+		const failure = await AIError.finalize(error, {
+			api: primary.api,
+			provider: primary.provider,
+			model: primary.id,
+			rawRequestDump: { api: primary.api, provider: primary.provider, model: primary.id },
+			capturedErrorResponse: error.captured,
+		});
+		const calls: string[] = [];
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: model => {
+				calls.push(model.id);
+				return calls.length === 1 ? finalizedErrorStream(model, failure) : recoveredTextStream(model, "Recovered");
+			},
+		});
+		const manager = SessionManager.inMemory();
+		session = new AgentSession({
+			agent,
+			sessionManager: manager,
+			modelRegistry,
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 1,
+				"retry.fallbackChains": { default: [`${fallback.provider}/${fallback.id}`] },
+			}),
+		});
+
+		await session.prompt("Test SambaNova 429 recovery");
+		await session.waitForIdle();
+
+		expect(calls).toEqual([primary.id, switches ? fallback.id : primary.id]);
+		expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		expect(manager.getEntries().filter(entry => entry.type === "model_change")).toMatchObject(
+			switches ? [{ fallback: { cause: { origin: "provider", kind: "usage_limit" } } }] : [],
+		);
 	});
 
 	it("Given an OpenAI account throttle, When retries exhaust, Then no fallback is requested", async () => {
