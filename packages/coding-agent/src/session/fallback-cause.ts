@@ -28,6 +28,14 @@ const QUOTA_DETAIL =
 	/\b(?:quota|credits?|balance|QUOTA_EXHAUSTED|clinepass limit|free limit reached on model|exhausted your capacity)\b|google\.rpc\.QuotaFailure|使用|用量|限额|额度|配额|余额/iu;
 const MODEL_FALLBACK_LIMIT_OPTIONS = { inferQuotaFromRetryDelay: false };
 const MINUTE_WINDOW_BILLING_OPTIONS = { inferBillingFromInsufficientQuota: false };
+const MINUTE_WINDOW =
+	/\bx-ratelimit-remaining-requests:\s*0;\s*x-ratelimit-remaining-requests-day:\s*[1-9]\d*(?:; minute-reset-ms: (\d+))?\)/i;
+
+/** Minute reset carried through OpenAI HTTP errors, independent of account-quota timing. */
+export function extractMinuteThrottleResetMs(message: string): number | undefined {
+	const reset = MINUTE_WINDOW.exec(message)?.[1];
+	return reset === undefined ? undefined : Number(reset);
+}
 
 function classifyLimit(status: number | undefined, text: string): Failure["limit"] {
 	// The upstream can use billing words for a short window or an in-flight spend throttle.
@@ -49,10 +57,7 @@ function classifyLimit(status: number | undefined, text: string): Failure["limit
 	if (status !== undefined && status !== 429 && status !== 403) return undefined;
 	if (!text) return status === 429 ? "throttle" : undefined;
 	// A positive daily remainder disambiguates the code, not an explicit billing diagnosis.
-	if (
-		status === 429 &&
-		/\bx-ratelimit-remaining-requests:\s*0;\s*x-ratelimit-remaining-requests-day:\s*[1-9]\d*\b/i.test(text)
-	) {
+	if (status === 429 && MINUTE_WINDOW.test(text)) {
 		return AIError.isBillingCapUsageLimit(status, text, MINUTE_WINDOW_BILLING_OPTIONS) ? "quota" : "throttle";
 	}
 

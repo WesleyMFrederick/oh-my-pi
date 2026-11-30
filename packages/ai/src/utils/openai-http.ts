@@ -217,7 +217,12 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 			/^[1-9]\d*$/.test(dailyRemaining) &&
 			response.headers.get("x-ratelimit-remaining-requests")?.trim() === "0"
 		) {
-			message += ` (x-ratelimit-remaining-requests: 0; x-ratelimit-remaining-requests-day: ${dailyRemaining})`;
+			const minuteReset = response.headers.get("x-ratelimit-reset-requests")?.trim();
+			const duration = minuteReset && /^(\d+(?:\.\d+)?)(ms|s)?$/.exec(minuteReset);
+			const resetMs = duration ? Math.ceil(Number(duration[1]) * (duration[2] === "ms" ? 1 : 1_000)) : undefined;
+			// Keep minute timing separate from Retry-After: the body can still establish a billing cap.
+			const reset = resetMs !== undefined && Number.isSafeInteger(resetMs) ? `; minute-reset-ms: ${resetMs}` : "";
+			message += ` (x-ratelimit-remaining-requests: 0; x-ratelimit-remaining-requests-day: ${dailyRemaining}${reset})`;
 		}
 	}
 	return new AIError.OpenAIHttpError(message, captured, code);

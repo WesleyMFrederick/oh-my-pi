@@ -51,7 +51,7 @@ import {
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
-import { classifyFallbackCause, type FallbackCause } from "./fallback-cause";
+import { classifyFallbackCause, extractMinuteThrottleResetMs, type FallbackCause } from "./fallback-cause";
 import type {
 	InitialRetryFallbackState,
 	UsageFallbackConfirmation,
@@ -2940,6 +2940,10 @@ export class TurnRecovery {
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		if (!staleUsageLimit && cause.origin === "harness" && cause.kind === "rate_limit") {
+			const minuteResetMs = extractMinuteThrottleResetMs(message.errorClassificationMessage ?? errorMessage);
+			if (minuteResetMs !== undefined) parsedRetryAfterMs = Math.max(parsedRetryAfterMs ?? 0, minuteResetMs);
+		}
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
 			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);

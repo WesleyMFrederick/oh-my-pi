@@ -39,7 +39,6 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { classifyFallbackCause } from "./fallback-cause";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -105,6 +104,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
+import { classifyFallbackCause, extractMinuteThrottleResetMs } from "./fallback-cause";
 import { type CustomMessage, type CustomMessagePayload, isUserAuthoredMessage, isUserTurnInitiator } from "./messages";
 import { journalCompletion } from "./model-usage-journal";
 import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages";
@@ -2190,13 +2190,16 @@ export class SessionAdvisors {
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
 		const timedTransient = retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
-		if (
-			cause.origin === "harness" &&
-			cause.kind === "rate_limit" &&
-			(await this.#waitOutAdvisorProviderBlock(advisor, retrySettings, false, { retryAfterMs }, signal))
-		) {
-			advisor.recoveryRetries++;
-			return true;
+		const harnessThrottle = cause.origin === "harness" && cause.kind === "rate_limit";
+		const minuteResetMs = harnessThrottle
+			? extractMinuteThrottleResetMs(assistantFailure?.errorClassificationMessage ?? message)
+			: undefined;
+		if (harnessThrottle) {
+			const waitMs = minuteResetMs === undefined ? retryAfterMs : Math.max(retryAfterMs ?? 0, minuteResetMs);
+			if (await this.#waitOutAdvisorProviderBlock(advisor, retrySettings, false, { retryAfterMs: waitMs }, signal)) {
+				advisor.recoveryRetries++;
+				return true;
+			}
 		}
 		const boundedRetry = cause.origin === "unknown" || (cause.origin === "harness" && cause.kind === "abort");
 		if (boundedRetry && retrySettings.enabled && advisor.recoveryRetries < retrySettings.maxRetries) {
@@ -2217,7 +2220,9 @@ export class SessionAdvisors {
 				trigger: "turn",
 				attempt: advisor.recoveryRetries + 1,
 			});
-			return false;
+			// A classified throttle is not exhausted quota. Stop this batch if the
+			// minute wait was declined or the runtime would otherwise latch on the label.
+			return harnessThrottle && (minuteResetMs !== undefined || AIError.isUsageLimit(error)) ? "stop" : false;
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
@@ -2397,10 +2402,10 @@ export class SessionAdvisors {
 
 	/**
 	 * Wait out a transient provider block (usage limit or timed rate limit) and
-	 * signal a retry, or decline. A declined usage limit latches
-	 * {@link AdvisorRuntime}'s quota state; a declined rate limit falls to the
-	 * runtime's generic 3-strike retry, so its spent budget is kept until the
-	 * batch succeeds or is abandoned. See {@link planAdvisorUsageLimitWait} for
+	 * signal a retry, or decline. The caller decides whether a decline latches
+	 * quota, drops the batch, or leaves the runtime its generic retry budget.
+	 * Keep the wait budget until success or abandonment unless quota latches.
+	 * See {@link planAdvisorUsageLimitWait} for
 	 * the wait-vs-decline decision; the wait is abortable via `signal`
 	 * (reset/dispose/session transition).
 	 */

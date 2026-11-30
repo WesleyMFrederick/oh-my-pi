@@ -471,21 +471,24 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it.each([
-		["retries a minute throttle on the pinned model", "Rate limit exceeded", false],
+		["retries a minute throttle on the pinned model", "Rate limit exceeded", false, true],
+		["waits for the minute reset on the pinned model", "Rate limit exceeded", false, false],
 		[
 			"switches on an explicit spending limit despite the minute headers",
 			"You have reached your spending limit",
 			true,
+			true,
 		],
-		["switches on explicit balance exhaustion despite the minute headers", "Insufficient balance", true],
-	] as const)("SambaNova %s", async (_name, message, switches) => {
+		["switches on explicit balance exhaustion despite the minute headers", "Insufficient balance", true, true],
+	] as const)("SambaNova %s", async (_name, message, switches, retryAfter) => {
 		const primary = getBundledModel("sambanova", "gpt-oss-120b")!;
 		const fallback = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const error = await captureOpenAIHttpError(
 			new Response(JSON.stringify({ error: { message, code: "insufficient_quota" } }), {
 				status: 429,
 				headers: {
-					"retry-after-ms": "1",
+					...(retryAfter ? { "retry-after-ms": "1" } : {}),
+					...(!retryAfter || switches ? { "x-ratelimit-reset-requests": "0.025" } : {}),
 					"x-ratelimit-remaining-requests": "0",
 					"x-ratelimit-remaining-requests-day": "100",
 				},
@@ -519,11 +522,13 @@ describe("AgentSession retry fallback", () => {
 				"retry.fallbackChains": { default: [`${fallback.provider}/${fallback.id}`] },
 			}),
 		});
+		const { retryStartEvents } = trackRetryEvents(session);
 
 		await session.prompt("Test SambaNova 429 recovery");
 		await session.waitForIdle();
 
 		expect(calls).toEqual([primary.id, switches ? fallback.id : primary.id]);
+		if (!retryAfter) expect(retryStartEvents.map(event => event.delayMs)).toEqual([25]);
 		expect(getLastAssistantMessage(session).stopReason).toBe("stop");
 		expect(manager.getEntries().filter(entry => entry.type === "model_change")).toMatchObject(
 			switches ? [{ fallback: { cause: { origin: "provider", kind: "usage_limit" } } }] : [],
@@ -3514,6 +3519,82 @@ describe("AgentSession retry fallback", () => {
 			expect(result.status).toBe("error");
 			expect(result.markReached).not.toHaveBeenCalled();
 		}, 15_000);
+	});
+
+	it.each([
+		["retries the pinned model after the minute reset", "0.025", 1, 1, [25], "running"],
+		["drops the batch when the same-model budget is spent", "25ms", 2, 1, [25], "error"],
+		["drops the batch if the minute reset exceeds the delay cap", "2s", 1, 1, [], "error"],
+	] as const)("SambaNova advisor %s", async (_name, reset, failures, maxRetries, waits, status) => {
+		const schedulerWait = mockSchedulerWaitWithClock();
+		const markReached = vi.spyOn(modelRegistry.authStorage.limits, "markReached");
+		const primary = getBundledModel("openai", "gpt-4o-mini")!;
+		const advisor = getBundledModel("sambanova", "gpt-oss-120b")!;
+		const fallback = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const advisorSelector = `${advisor.provider}/${advisor.id}`;
+		const error = await captureOpenAIHttpError(
+			new Response(JSON.stringify({ error: { message: "Rate limit exceeded", code: "insufficient_quota" } }), {
+				status: 429,
+				headers: {
+					"x-ratelimit-remaining-requests": "0",
+					"x-ratelimit-remaining-requests-day": "100",
+					"x-ratelimit-reset-requests": reset,
+					"x-ratelimit-reset-requests-day": "86400",
+				},
+			}),
+		);
+		const failure = await AIError.finalize(error, {
+			api: advisor.api,
+			provider: advisor.provider,
+			model: advisor.id,
+			rawRequestDump: { api: advisor.api, provider: advisor.provider, model: advisor.id },
+			capturedErrorResponse: error.captured,
+		});
+		const calls: string[] = [];
+		const settled = Promise.withResolvers<void>();
+		const manager = SessionManager.inMemory();
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 0,
+			"retry.maxDelayMs": 1_000,
+			"retry.maxRetries": maxRetries,
+			"retry.fallbackChains": { advisor: [`${fallback.provider}/${fallback.id}`] },
+		});
+		settings.setModelRole("advisor", advisorSelector);
+		session = new AgentSession({
+			agent: new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: createMockModel({ responses: [{ content: ["Primary complete"] }] }).stream,
+			}),
+			sessionManager: manager,
+			settings,
+			modelRegistry,
+			advisorConfigs: [{ name: "sambanova-minute-reset", model: advisorSelector }],
+			advisorStreamFn: model => {
+				calls.push(`${model.provider}/${model.id}`);
+				return calls.length <= failures
+					? finalizedErrorStream(model, failure)
+					: recoveredTextStream(model, "Advisor recovered");
+			},
+		});
+		session.subscribe(event => {
+			if (event.type === "advisor_yielded" || (event.type === "notice" && event.source === "advisor")) {
+				settled.resolve();
+			}
+		});
+		session.setAdvisorEnabled(true);
+		await session.prompt("Complete one primary turn");
+		await session.waitForIdle();
+		await withTimeout(settled.promise, 2_000, "SambaNova advisor retry did not settle");
+
+		expect(session.getAdvisorStatusOverview().advisors[0]?.status).toBe(status);
+		expect(calls).toEqual(Array(waits.length + 1).fill(advisorSelector));
+		expect(schedulerWait.mock.calls.map(([delay]) => delay)).toEqual([...waits]);
+		expect(markReached).not.toHaveBeenCalled();
+		expect(
+			manager.getEntries().some(entry => entry.type === "custom" && entry.customType === "omp:advisor-model-switch"),
+		).toBe(false);
 	});
 
 	it("hops an advisor to the chain owned by the fallback it landed on", async () => {
