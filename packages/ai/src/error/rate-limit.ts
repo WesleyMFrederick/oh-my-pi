@@ -176,7 +176,10 @@ export function parseJsonBody(errorMessage: string): Record<string, unknown> | u
  * Cloud Code Assist prefixes the JSON with its HTTP error label, so accept an
  * embedded top-level object as well as a raw JSON body.
  */
-function parseGoogleRpcRateLimitReason(errorMessage: string): RateLimitReason | undefined {
+function parseGoogleRpcRateLimitReason(
+	errorMessage: string,
+	inferQuotaFromRetryDelay = true,
+): RateLimitReason | undefined {
 	const body = parseJsonBody(errorMessage);
 	const error = asRecord(body?.error);
 	if (typeof error?.status !== "string" || error.status.trim().toUpperCase() !== "RESOURCE_EXHAUSTED") {
@@ -252,6 +255,7 @@ function parseGoogleRpcRateLimitReason(errorMessage: string): RateLimitReason | 
 		}
 	}
 	if (sawShortWindowViolation || sawGenericRateLimitInfo) {
+		if (!inferQuotaFromRetryDelay) return "RATE_LIMIT_EXCEEDED";
 		const retryDelayMs = extractRetryHint(undefined, errorMessage);
 		return retryDelayMs !== undefined && retryDelayMs >= LONG_RATE_LIMIT_DELAY_MS
 			? "QUOTA_EXHAUSTED"
@@ -264,7 +268,9 @@ function parseGoogleRpcRateLimitReason(errorMessage: string): RateLimitReason | 
 		if (detail?.["@type"] !== GOOGLE_RPC_RETRY_INFO_TYPE) continue;
 		const retryDelayMs = extractRetryHint(undefined, errorMessage);
 		if (retryDelayMs !== undefined) {
-			return retryDelayMs >= LONG_RATE_LIMIT_DELAY_MS ? "QUOTA_EXHAUSTED" : "RATE_LIMIT_EXCEEDED";
+			return inferQuotaFromRetryDelay && retryDelayMs >= LONG_RATE_LIMIT_DELAY_MS
+				? "QUOTA_EXHAUSTED"
+				: "RATE_LIMIT_EXCEEDED";
 		}
 	}
 
@@ -285,9 +291,13 @@ function isQuotaExhaustedReason(reason: RateLimitReason): boolean {
  *
  * Bare "resource exhausted" / "resource_exhausted" maps to MODEL_CAPACITY (transient, short wait).
  * Explicit details such as "quota exceeded" retain their normal classification.
+ * Set `inferQuotaFromRetryDelay` to false when a long Google retry hint is not sufficient evidence of quota exhaustion.
  */
-export function parseRateLimitReason(errorMessage: string): RateLimitReason {
-	const structuredReason = parseGoogleRpcRateLimitReason(errorMessage);
+export function parseRateLimitReason(
+	errorMessage: string,
+	options?: { inferQuotaFromRetryDelay?: boolean },
+): RateLimitReason {
+	const structuredReason = parseGoogleRpcRateLimitReason(errorMessage, options?.inferQuotaFromRetryDelay !== false);
 	if (structuredReason !== undefined) return structuredReason;
 	const lowerWithStatus = errorMessage.toLowerCase();
 	const lower = lowerWithStatus.replace(RESOURCE_EXHAUSTED_PATTERN, "");

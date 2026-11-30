@@ -1,6 +1,5 @@
-import type { AssistantMessage, RateLimitReason } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 
 export type FallbackCause = { origin: "harness" | "provider" | "unknown"; kind: string; code?: string };
@@ -11,38 +10,67 @@ type Failure = {
 	text: string;
 	code?: string;
 	status?: number;
-	googleRateLimitReason?: RateLimitReason;
+	limit?: "quota" | "throttle";
 };
 type Rule = { origin: FallbackCause["origin"]; kind: string; matches: (failure: Failure) => boolean };
+
+const QUOTA_CODE =
+	/\b(?:usage[_ -]limit[_ -]reached|usage_not_included|organization_usage_limit_exceeded|enforced_spend_limit_reached|exceeded_current_quota_error|quota_exceeded|service[_-]?quota[_-]?exceeded[_-]?exception|arrearage|not_enough_balance|account_overdue|coding_plan_(?:hour|week|month)_quota_exceeded)\b/i;
+const LONG_WINDOW_LIMIT =
+	/\bfree[-_ ]models[-_ ]per[-_ ]day\b|\bused up your daily free allocation\b|\b(?:[rt]pd|daily|weekly|monthly|per[-_ ]day)\b[^\n]{0,40}\b(?:limit|quota)\b[^\n]{0,40}\b(?:exceed\w*|reach\w*|exhaust\w*)\b|\b(?:quota|limit)\s+(?:exceeded|reached|exhausted)[:\s]+[rt]pd\b/i;
+const THROTTLE_SIGNAL =
+	/\b(?:turn_rate_limit_exceeded|rate[_ -]limit(?:[_ -](?:error|exceeded|reached)(?:_error)?)?|rate[_ -]limited|too[_ -]?many[_ -]?requests|request[_ -]limit[_ -]exceeded|throttl(?:ed|ing)(?:[_ -]?(?:error|exception))?|slot_busy|ramp_limit_exceeded|in_flight_budget_exhausted)\b/i;
+// The shared parser also infers quota from account-rate wording and bare “exhausted”.
+// In the model switch policy only use its quota verdict when the body actually names quota.
+const QUOTA_DETAIL =
+	/\b(?:quota|credits?|balance|QUOTA_EXHAUSTED|clinepass limit|free limit reached on model|exhausted your capacity)\b|google\.rpc\.QuotaFailure|使用|用量|限额|额度|配额|余额/iu;
+const MODEL_FALLBACK_LIMIT_OPTIONS = { inferQuotaFromRetryDelay: false };
+
+function classifyLimit(status: number | undefined, text: string): Failure["limit"] {
+	// The upstream can use billing words for a short window or an in-flight spend throttle.
+	if (AIError.isDashScopeTokenLimitText(text) || (status === 402 && /\bin_flight_budget_exhausted\b/i.test(text))) {
+		return "throttle";
+	}
+	if (
+		status === 402 ||
+		/\bpayment required\b/i.test(text) ||
+		QUOTA_CODE.test(text) ||
+		LONG_WINDOW_LIMIT.test(text) ||
+		/\b(?:you have reached your specified (?:workspace )?api usage limits|out of (?:extra )?usage|policy budget exceeded)\b/i.test(
+			text,
+		)
+	) {
+		return "quota";
+	}
+	if (status !== undefined && status !== 429 && status !== 403) return undefined;
+	if (!text) return status === 429 ? "throttle" : undefined;
+
+	const reason = AIError.parseRateLimitReason(text, MODEL_FALLBACK_LIMIT_OPTIONS);
+	if (
+		AIError.isBillingCapUsageLimit(status, text) ||
+		reason === "INSUFFICIENT_G1_CREDITS_BALANCE" ||
+		(reason === "QUOTA_EXHAUSTED" && QUOTA_DETAIL.test(text)) ||
+		((status === 403 || (status === undefined && /\bpermission_denied\b/i.test(text))) &&
+			AIError.isAccountScopedCapText(text))
+	) {
+		return "quota";
+	}
+	if (
+		status === 429 ||
+		reason === "CONCURRENT_LIMIT" ||
+		(reason === "RATE_LIMIT_EXCEEDED" && !/\bpresque\b/i.test(text)) ||
+		THROTTLE_SIGNAL.test(text)
+	) {
+		return "throttle";
+	}
+	return undefined;
+}
 
 // Explicit quota evidence wins over throttle envelopes; broad usage flags do not.
 const RULES: readonly Rule[] = [
 	{ origin: "harness", kind: "steer_collision", matches: f => f.code === "unsupported_native_inflight_message" },
-	{
-		origin: "provider",
-		kind: "usage_limit",
-		matches: f =>
-			/usage.limit.reached|insufficient_quota/i.test(f.text) ||
-			f.googleRateLimitReason === "QUOTA_EXHAUSTED" ||
-			f.googleRateLimitReason === "INSUFFICIENT_G1_CREDITS_BALANCE",
-	},
-	{
-		origin: "harness",
-		kind: "rate_limit",
-		matches: f =>
-			f.code === "turn_rate_limit_exceeded" ||
-			f.googleRateLimitReason === "RATE_LIMIT_EXCEEDED" ||
-			(f.status === 429 &&
-				f.message.provider === "openai" &&
-				(f.code === "rate_limit_exceeded" || /rate.limit|too many requests/i.test(f.text))) ||
-			(f.status === 429 &&
-				f.message.provider === "openai-codex" &&
-				(f.code === undefined || f.code === "rate_limit_error" || f.code === "rate_limit_exceeded") &&
-				/^ChatGPT rate limit exceeded\b/i.test(f.text)) ||
-			(f.status === 429 &&
-				/rate_limit_error/i.test(f.text) &&
-				(f.message.provider === "anthropic" || /anthropic|"type"\s*:\s*"error"/i.test(f.text))),
-	},
+	{ origin: "provider", kind: "usage_limit", matches: f => f.limit === "quota" },
+	{ origin: "harness", kind: "rate_limit", matches: f => f.limit === "throttle" },
 	{
 		origin: "harness",
 		kind: "connection_lifetime",
@@ -61,12 +89,7 @@ const RULES: readonly Rule[] = [
 	{
 		origin: "provider",
 		kind: "usage_limit",
-		matches: f =>
-			f.code === "usage_limit_reached" ||
-			f.status === 402 ||
-			/payment required/i.test(f.text) ||
-			AIError.is(f.errorId, AIError.Flag.UsageLimit) ||
-			/usage.limit.reached/i.test(f.text),
+		matches: f => AIError.is(f.errorId, AIError.Flag.UsageLimit),
 	},
 	{
 		origin: "provider",
@@ -114,10 +137,7 @@ export function classifyFallbackCause(message: AssistantMessage, errorId: number
 		message.errorStatus ??
 		extractHttpStatusFromError({ message: text }) ??
 		(statusText === undefined ? undefined : Number(statusText));
-	const providerId = status === 429 ? getProviderDefinition(message.provider)?.id : undefined;
-	const googleRateLimitReason =
-		providerId === "google" || providerId?.startsWith("google-") ? AIError.parseRateLimitReason(text) : undefined;
-	const failure: Failure = { message, errorId, text, code, status, googleRateLimitReason };
+	const failure: Failure = { message, errorId, text, code, status, limit: classifyLimit(status, text) };
 	const rule = RULES.find(rule => rule.matches(failure));
 	const cause: FallbackCause = { origin: rule?.origin ?? "unknown", kind: rule?.kind ?? "unclassified" };
 	return code === undefined ? cause : { ...cause, code };

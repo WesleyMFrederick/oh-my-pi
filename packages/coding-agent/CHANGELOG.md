@@ -20,7 +20,7 @@
 
 - Prevent harness-caused failures from switching models; retry overload and unknown failures on the same model, and record fallback causes and triggers in session history, advisor switch records, warnings, and parent task results.
 - Fixed finalized Codex turn-rate limits and generic invalid requests bypassing the harness fallback gate, preserved same-model stale replay repair, and kept advisor model switches out of child task fallback results even when an exact-model or provider chain owns the advisor's fallback.
-- Fixed ordinary OpenAI account throttles bypassing the harness gate, explicit quota errors being mistaken for Anthropic throttles (blocking saved resets), and advisor socket failures switching before hinted same-model retries.
+- Keep the current model on HTTP 429 and short-term throttles from any provider. Explicit account, plan, or billing quota exhaustion can still trigger fallback. Advisor socket failures spend hinted same-model retries before switching.
 - Quoted `xd://<tool>` placeholders in system prompt help to avoid HTTP 429 responses from Antigravity Gemini when tool devices are mounted.
 - Reworded the eval commit instructions to avoid an Antigravity Gemini HTTP 429 triggered by the previous wording.
 - Kept Antigravity CLI Gemini tool descriptions in provider schemas by default to avoid HTTP 429 responses with the full inline inventory.

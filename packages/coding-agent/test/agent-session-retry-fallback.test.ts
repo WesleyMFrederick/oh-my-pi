@@ -4465,7 +4465,7 @@ describe("AgentSession retry fallback", () => {
 			switchesModel: false,
 		},
 		{
-			// A status without a recognized cause first spends same-model retries.
+			// A 429 concurrency cap cannot move the session off its pinned model.
 			name: "a 429 concurrency cap with retry.rateLimitWalksChain on",
 			failure: () =>
 				AIError.finalize(
@@ -4478,7 +4478,7 @@ describe("AgentSession retry fallback", () => {
 				),
 			extraSettings: { "retry.rateLimitWalksChain": true },
 			primaryAttempts: 4,
-			switchesModel: true,
+			switchesModel: false,
 		},
 		{
 			// A token-cap body is a harness throttle, not a provider model fault.
