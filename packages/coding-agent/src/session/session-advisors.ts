@@ -62,6 +62,7 @@ import {
 	type AdvisorSeverity,
 	type AdvisorSyncBacklog,
 	AdvisorTranscriptRecorder,
+	type AdvisorTurnRecovery,
 	advisorTranscriptFilename,
 	buildAdvisorQuarantineSourceText,
 	compareAdvisorNotes,
@@ -2156,7 +2157,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | "stop"> {
+	): Promise<AdvisorTurnRecovery> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2222,7 +2223,9 @@ export class SessionAdvisors {
 			});
 			// A classified throttle is not exhausted quota. Stop this batch if the
 			// minute wait was declined or the runtime would otherwise latch on the label.
-			return harnessThrottle && (minuteResetMs !== undefined || AIError.isUsageLimit(error)) ? "stop" : false;
+			return harnessThrottle && (minuteResetMs !== undefined || AIError.isUsageLimit(error))
+				? "drop-throttled-batch"
+				: false;
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);

@@ -42,6 +42,9 @@ export interface AdvisorAgent {
 	readonly state: { messages: AgentMessage[]; error?: string };
 }
 
+/** Host recovery decision for the current advisor batch. */
+export type AdvisorTurnRecovery = boolean | "stop" | "drop-throttled-batch";
+
 export interface AdvisorRuntimeHost {
 	/** Live primary transcript (use `agent.state.messages`). */
 	snapshotMessages(): AgentMessage[];
@@ -71,16 +74,17 @@ export interface AdvisorRuntimeHost {
 	 * Called with the error of every failed advisor turn, before the retry sleep
 	 * or the dropped-after-3 path. Lets the host apply credential-level remedies
 	 * and configured model fallback that the advisor loop cannot perform itself.
-	 * Return `true` to retry the clean batch with a fresh failure budget, or
-	 * `"stop"` to surface the error without further retries. `failedMessages`
-	 * contains the failed prompt's appended turns before rollback. Errors thrown
-	 * here are logged and swallowed.
+	 * Return `true` to retry the clean batch with a fresh failure budget, `"stop"`
+	 * to surface the error without further retries, or `"drop-throttled-batch"`
+	 * to drop a transiently throttled batch without spending a hard-stop strike.
+	 * `failedMessages` contains the failed prompt's appended turns before rollback.
+	 * Errors thrown here are logged and swallowed.
 	 */
 	onTurnError?(
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean | "stop" | undefined> | boolean | "stop" | undefined;
+	): Promise<AdvisorTurnRecovery | undefined> | AdvisorTurnRecovery | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
@@ -1600,7 +1604,7 @@ export class AdvisorRuntime {
 						this.#notifyWaiters();
 						continue;
 					}
-					let recovery: boolean | "stop" | undefined;
+					let recovery: AdvisorTurnRecovery | undefined;
 					try {
 						recovery = await raceWithSignal(
 							Promise.resolve(this.host.onTurnError?.(err, failedMessages, iterationAbort.signal)),
@@ -1650,7 +1654,8 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (recovery !== "stop" && AIError.isUsageLimit(err)) {
+					const dropThrottledBatch = recovery === "drop-throttled-batch";
+					if (!dropThrottledBatch && recovery !== "stop" && AIError.isUsageLimit(err)) {
 						// Host recovery (credential switch / fallback chain) declined:
 						// pause on the quota latch instead of burning retries — provider
 						// quota windows (5h/7d) outlast any retry budget. The batch is
@@ -1679,7 +1684,7 @@ export class AdvisorRuntime {
 						}
 						break;
 					}
-					if (recovery === "stop" || !terminalFailureRetriable) {
+					if (dropThrottledBatch || recovery === "stop" || !terminalFailureRetriable) {
 						logger.warn("advisor terminal failure; dropping bounded batch");
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
@@ -1687,7 +1692,7 @@ export class AdvisorRuntime {
 						// The dropped batch may carry primary-context we never delivered; drop
 						// the seen-state too so queued raw deltas re-expand before delivery.
 						this.#clearSeenContext();
-						this.#noteDroppedBacklog(err);
+						if (!dropThrottledBatch) this.#noteDroppedBacklog(err);
 						success = true;
 					} else if (contextOverflow) {
 						this.#consecutiveFailures = 0;
