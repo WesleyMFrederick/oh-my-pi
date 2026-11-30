@@ -84,10 +84,11 @@ function getLastAssistantMessage(session: AgentSession): AssistantMessage {
 function createFallbackAgent(
 	primaryModel: Model,
 	requestedModels: string[],
-	options: { retryAfterMs?: number; firstError?: string | Error } = {},
+	options: { retryAfterMs?: number; firstError?: string | Error; primaryFailureCount?: number } = {},
 ): Agent {
 	const retryAfterMs = options.retryAfterMs ?? FALLBACK_TEST_RETRY_AFTER_MS;
 	const firstError = options.firstError ?? `503 provider unavailable retry-after-ms=${retryAfterMs}`;
+	const primaryFailureCount = options.primaryFailureCount ?? 1;
 	const mock = createMockModel();
 	let primaryAttempts = 0;
 	return new Agent({
@@ -100,7 +101,11 @@ function createFallbackAgent(
 		},
 		streamFn: (model, context, options) => {
 			requestedModels.push(`${model.provider}/${model.id}`);
-			if (model.provider === primaryModel.provider && model.id === primaryModel.id && primaryAttempts === 0) {
+			if (
+				model.provider === primaryModel.provider &&
+				model.id === primaryModel.id &&
+				primaryAttempts < primaryFailureCount
+			) {
 				primaryAttempts += 1;
 				mock.push({ throw: firstError });
 			} else {
@@ -1156,6 +1161,7 @@ describe("AgentSession retry fallback", () => {
 				provider: "devin",
 				kind: "empty-body",
 			}),
+			primaryFailureCount: 2,
 		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -1183,7 +1189,7 @@ describe("AgentSession retry fallback", () => {
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
-		expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		expect(getLastAssistantMessage(session).stopReason).toBe("error");
 		expect(session.model?.provider).toBe(primaryModel.provider);
 	});
 
@@ -3064,6 +3070,59 @@ describe("AgentSession retry fallback", () => {
 			provider: advisorPrimary.provider,
 			id: advisorPrimary.id,
 		});
+	});
+
+	it("surfaces an advisor socket error when its retry hint exceeds the delay cap", async () => {
+		const mainModel = getBundledModel("openai", "gpt-4o-mini")!;
+		const advisorPrimary = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const advisorSelector = `${advisorPrimary.provider}/${advisorPrimary.id}`;
+		const errorMessage = "socket closed retry-after-ms=60000";
+		const advisorMock = createMockModel({ responses: [{ stopReason: "error", errorMessage }] });
+		const requestedAdvisorModels: string[] = [];
+		const settled = Promise.withResolvers<void>();
+		const failures: string[] = [];
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: mainModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: createMockModel({ responses: [{ content: ["Primary complete"] }] }).stream,
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.maxRetries": 1,
+			"retry.maxDelayMs": 100,
+			"retry.fallbackChains": { advisor: ["google/gemini-2.5-flash"] },
+			"advisor.syncBacklog": "1",
+		});
+		settings.setModelRole("advisor", advisorSelector);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorConfigs: [{ name: "socket-test", model: advisorSelector }],
+			advisorStreamFn: (model, context, options) => {
+				const selector = `${model.provider}/${model.id}`;
+				requestedAdvisorModels.push(selector);
+				return selector === advisorSelector
+					? advisorMock.stream(model, context, options)
+					: recoveredTextStream(model, "Unexpected fallback");
+			},
+		});
+		session.subscribe(event => {
+			if (event.type === "notice" && event.source === "advisor" && event.message.includes("unavailable")) {
+				failures.push(event.message);
+				settled.resolve();
+			}
+			if (event.type === "retry_fallback_succeeded") settled.resolve();
+		});
+
+		session.setAdvisorEnabled(true);
+		await session.prompt("Complete one primary turn");
+		await session.waitForIdle();
+		await withTimeout(settled.promise, 2_000, "advisor retry did not settle");
+
+		expect(requestedAdvisorModels).toEqual([advisorSelector]);
+		expect(failures).toEqual([expect.stringContaining(errorMessage)]);
 	});
 
 	it("retries an advisor's transient error on its own model under retry.fallbackOn usage-limit", async () => {
@@ -7200,6 +7259,42 @@ describe("AgentSession retry fallback", () => {
 		for (const serving of servingDuringSwaps) {
 			expect(serving?.selector).not.toBe(`${primaryModel.provider}/${primaryModel.id}`);
 		}
+	});
+
+	it("degrades Fireworks Fast to base without a same-model retry when retries are disabled", async () => {
+		const fastModel = getBundledModel("fireworks", "kimi-k3-fast")!;
+		const baseId = fastModel.id.replace(/-fast$/, "");
+		const requestedModels: string[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: fastModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(model.id);
+				mock.push(model.id === fastModel.id ? { throw: "socket closed" } : { content: ["Base answered"] });
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 1,
+			"retry.fallbackChains": { default: ["openai/gpt-4o-mini"] },
+		});
+		settings.setModelRole("default", `${fastModel.provider}/${fastModel.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+
+		await session.prompt("Degrade off Fast without retrying it");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([fastModel.id, baseId]);
+		expect(getLastAssistantMessage(session).stopReason).toBe("stop");
 	});
 
 	it("reports a Fireworks Fast degrade as fallback-routed even though it arms no chain", async () => {

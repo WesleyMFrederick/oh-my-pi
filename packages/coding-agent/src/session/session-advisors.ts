@@ -2156,7 +2156,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<boolean | "stop"> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2206,6 +2206,8 @@ export class SessionAdvisors {
 				advisor.recoveryRetries++;
 				return true;
 			}
+			// Declining recovery would let the runtime retry outside the configured delay cap.
+			if (cause.origin === "unknown") return "stop";
 		}
 		if (cause.origin === "harness") {
 			this.#host.sessionManager.appendCustomEntry("omp:model-switch-refused", {

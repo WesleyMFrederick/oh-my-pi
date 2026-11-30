@@ -21,6 +21,25 @@ describe("fallback causes", () => {
 		expect(classifyFallbackCause({ provider, errorMessage } as AssistantMessage, 0)).toMatchObject({ origin, kind });
 	});
 
+	it.each([
+		["GenerateRequestsPerMinutePerProject", "harness", "rate_limit"],
+		["GenerateRequestsPerDayPerProject", "provider", "usage_limit"],
+	] as const)("classifies Gemini 429 RATE_LIMIT_EXCEEDED with %s as %s/%s", (quotaId, origin, kind) => {
+		const errorMessage = JSON.stringify({
+			error: {
+				code: 429,
+				status: "RESOURCE_EXHAUSTED",
+				details: [
+					{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "RATE_LIMIT_EXCEEDED" },
+					{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId }] },
+				],
+			},
+		});
+		expect(
+			classifyFallbackCause({ provider: "google", errorStatus: 429, errorMessage } as AssistantMessage, 0),
+		).toMatchObject({ origin, kind });
+	});
+
 	it("Given a rate-limit response tagged as quota, When classified, Then harness overload wins", () => {
 		const cause = classifyFallbackCause(
 			{

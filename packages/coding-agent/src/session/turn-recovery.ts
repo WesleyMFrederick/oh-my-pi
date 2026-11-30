@@ -2879,9 +2879,11 @@ export class TurnRecovery {
 		// (every rotation sets switchedCredential and skips it), so without
 		// this last resort a provider-wide usage cap never fails over to the
 		// configured chain.
-		const maxRetries = this.#isBoundedThinkingStreamClose(message)
-			? Math.min(retrySettings.maxRetries, 1)
-			: retrySettings.maxRetries;
+		const maxRetries = !retrySettings.enabled
+			? 0
+			: this.#isBoundedThinkingStreamClose(message)
+				? Math.min(retrySettings.maxRetries, 1)
+				: retrySettings.maxRetries;
 		const retryBudgetExhausted =
 			this.#retryAttempt > maxRetries || this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 
@@ -3099,7 +3101,7 @@ export class TurnRecovery {
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
-		if (accountPolicyDenial && currentModel) {
+		if (retrySettings.enabled && accountPolicyDenial && currentModel) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
 				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??
@@ -3275,6 +3277,7 @@ export class TurnRecovery {
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
 			if (
 				allowModelFallback &&
+				retrySettings.enabled &&
 				retrySettings.modelFallback &&
 				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
 				!staleUsageLimit &&
@@ -3345,6 +3348,13 @@ export class TurnRecovery {
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}
+		}
+
+		// With retries disabled, the only recovery is a successful Fast-to-base switch.
+		if (!retrySettings.enabled && !switchedModel) {
+			this.#retryAttempt = 0;
+			this.resolveRetry();
+			return false;
 		}
 
 		if (retryBudgetExhausted && staleUsageLimit) {

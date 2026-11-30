@@ -1,10 +1,17 @@
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, RateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 
 export type FallbackCause = { origin: "harness" | "provider" | "unknown"; kind: string; code?: string };
 
-type Failure = { message: AssistantMessage; errorId: number; text: string; code?: string; status?: number };
+type Failure = {
+	message: AssistantMessage;
+	errorId: number;
+	text: string;
+	code?: string;
+	status?: number;
+	googleRateLimitReason?: RateLimitReason;
+};
 type Rule = { origin: FallbackCause["origin"]; kind: string; matches: (failure: Failure) => boolean };
 
 // Explicit quota evidence wins over throttle envelopes; broad usage flags do not.
@@ -13,13 +20,17 @@ const RULES: readonly Rule[] = [
 	{
 		origin: "provider",
 		kind: "usage_limit",
-		matches: f => /usage.limit.reached|insufficient_quota/i.test(f.text),
+		matches: f =>
+			/usage.limit.reached|insufficient_quota/i.test(f.text) ||
+			f.googleRateLimitReason === "QUOTA_EXHAUSTED" ||
+			f.googleRateLimitReason === "INSUFFICIENT_G1_CREDITS_BALANCE",
 	},
 	{
 		origin: "harness",
 		kind: "rate_limit",
 		matches: f =>
 			f.code === "turn_rate_limit_exceeded" ||
+			f.googleRateLimitReason === "RATE_LIMIT_EXCEEDED" ||
 			(f.status === 429 &&
 				f.message.provider === "openai" &&
 				(f.code === "rate_limit_exceeded" || /rate.limit|too many requests/i.test(f.text))) ||
@@ -102,7 +113,9 @@ export function classifyFallbackCause(message: AssistantMessage, errorId: number
 		message.errorStatus ??
 		extractHttpStatusFromError({ message: text }) ??
 		(statusText === undefined ? undefined : Number(statusText));
-	const failure: Failure = { message, errorId, text, code, status };
+	const googleRateLimitReason =
+		status === 429 && message.provider === "google" ? AIError.parseRateLimitReason(text) : undefined;
+	const failure: Failure = { message, errorId, text, code, status, googleRateLimitReason };
 	const rule = RULES.find(rule => rule.matches(failure));
 	const cause: FallbackCause = { origin: rule?.origin ?? "unknown", kind: rule?.kind ?? "unclassified" };
 	return code === undefined ? cause : { ...cause, code };
