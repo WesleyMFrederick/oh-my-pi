@@ -1,5 +1,6 @@
 import type { AssistantMessage, RateLimitReason } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 
 export type FallbackCause = { origin: "harness" | "provider" | "unknown"; kind: string; code?: string };
@@ -113,8 +114,9 @@ export function classifyFallbackCause(message: AssistantMessage, errorId: number
 		message.errorStatus ??
 		extractHttpStatusFromError({ message: text }) ??
 		(statusText === undefined ? undefined : Number(statusText));
+	const providerId = status === 429 ? getProviderDefinition(message.provider)?.id : undefined;
 	const googleRateLimitReason =
-		status === 429 && message.provider === "google" ? AIError.parseRateLimitReason(text) : undefined;
+		providerId === "google" || providerId?.startsWith("google-") ? AIError.parseRateLimitReason(text) : undefined;
 	const failure: Failure = { message, errorId, text, code, status, googleRateLimitReason };
 	const rule = RULES.find(rule => rule.matches(failure));
 	const cause: FallbackCause = { origin: rule?.origin ?? "unknown", kind: rule?.kind ?? "unclassified" };

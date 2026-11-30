@@ -22,23 +22,32 @@ describe("fallback causes", () => {
 	});
 
 	it.each([
-		["GenerateRequestsPerMinutePerProject", "harness", "rate_limit"],
-		["GenerateRequestsPerDayPerProject", "provider", "usage_limit"],
-	] as const)("classifies Gemini 429 RATE_LIMIT_EXCEEDED with %s as %s/%s", (quotaId, origin, kind) => {
-		const errorMessage = JSON.stringify({
-			error: {
-				code: 429,
-				status: "RESOURCE_EXHAUSTED",
-				details: [
-					{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "RATE_LIMIT_EXCEEDED" },
-					{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId }] },
-				],
-			},
-		});
-		expect(
-			classifyFallbackCause({ provider: "google", errorStatus: 429, errorMessage } as AssistantMessage, 0),
-		).toMatchObject({ origin, kind });
-	});
+		["google", "google-generative-ai", "GenerateRequestsPerMinutePerProject", "harness", "rate_limit"],
+		["google", "google-generative-ai", "GenerateRequestsPerDayPerProject", "provider", "usage_limit"],
+		["google-vertex", "google-vertex", "GenerateRequestsPerMinutePerProject", "harness", "rate_limit"],
+		["google-vertex", "google-vertex", "GenerateRequestsPerDayPerProject", "provider", "usage_limit"],
+		["google-antigravity", "google-gemini-cli", "GenerateRequestsPerMinutePerProject", "harness", "rate_limit"],
+		["google-antigravity", "google-gemini-cli", "GenerateRequestsPerDayPerProject", "provider", "usage_limit"],
+		["google-gemini-cli", "google-gemini-cli", "GenerateRequestsPerMinutePerProject", "harness", "rate_limit"],
+		["google-gemini-cli", "google-gemini-cli", "GenerateRequestsPerDayPerProject", "provider", "usage_limit"],
+	] as const)(
+		"classifies %s (%s) 429 RATE_LIMIT_EXCEEDED with %s as %s/%s",
+		(provider, api, quotaId, origin, kind) => {
+			const errorMessage = JSON.stringify({
+				error: {
+					code: 429,
+					status: "RESOURCE_EXHAUSTED",
+					details: [
+						{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "RATE_LIMIT_EXCEEDED" },
+						{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId }] },
+					],
+				},
+			});
+			expect(
+				classifyFallbackCause({ provider, api, errorStatus: 429, errorMessage } as AssistantMessage, 0),
+			).toMatchObject({ origin, kind });
+		},
+	);
 
 	it("Given a rate-limit response tagged as quota, When classified, Then harness overload wins", () => {
 		const cause = classifyFallbackCause(
