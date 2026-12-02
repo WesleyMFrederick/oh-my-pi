@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as daemonClientModule from "@oh-my-pi/pi-coding-agent/daemon/client";
-import { daemonClient, isolateDaemonForSmokeTest } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { daemonClient, isolateDaemonForSmokeTest, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { DaemonClient, DaemonTunnel } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { encodeMessageFrame, MessageFramer } from "@oh-my-pi/pi-coding-agent/jsonrpc/message-framing";
 import {
@@ -21,6 +21,7 @@ import {
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
+	LSP_RESERVATION_EXPIRED_ERROR,
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireParams,
 	type LspAcquireResult,
@@ -689,6 +690,70 @@ describe("lsp server limit", () => {
 			expect(state.pid).toBe(firstState.pid);
 			expect(state.initializeCount).toBe(1);
 			await first.closed;
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
+	test(
+		"a stale reservation neither opens nor attaches the instance another client reserved since",
+		async () => {
+			const client = await daemon();
+			const other = await probeDaemon();
+			if (!other) throw new Error("no daemon to reach on a second connection");
+			try {
+				const server = flavor("a");
+				const queue: QueueParams = { maxServers: 1 };
+				const params: LspUnitParams = { ...server, spawnEnv: baseEnv(server.env), maxServers: 1 };
+				const stale = await acquire(client, server, queue);
+				// Dropping the reservation stands in for its expiry.
+				await client.call(LSP_MODULE_KIND, LSP_UNRESERVE_METHOD, stale);
+				const fresh = await acquire(other, server, queue);
+				expect(fresh.key).toBe(stale.key);
+
+				const unit = { kind: LSP_MODULE_KIND, scope: stale.scope, key: stale.key, params };
+				const openError = await client.open(unit).then(
+					() => undefined,
+					(failure: unknown) => failure,
+				);
+				expect(openError instanceof Error ? openError.message : String(openError)).toStartWith(
+					`${LSP_RESERVATION_EXPIRED_ERROR}:`,
+				);
+
+				const owner = await attach(other, fresh, params);
+				await owner.initialize();
+				await trackedState(owner);
+				// The late open adopts the running unit; the daemon closes the tunnel the stale token attaches.
+				const opened = await client.open(unit);
+				const intruder = new LspSession(await client.attach(opened.unit.id, stale.token));
+				sessions.push(intruder);
+				await intruder.closed;
+				expect(await owner.request<EchoResult>("fake/echo", { value: "owner" })).toEqual({ value: "owner" });
+			} finally {
+				other.close();
+			}
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
+	test(
+		"acquires whose client disconnects during the cwd lookup hold no slot, so a live caller at limit 1 gets a server",
+		async () => {
+			const client = await daemon();
+			const dead = await probeDaemon();
+			if (!dead) throw new Error("no daemon to reach on a second connection");
+			const server = flavor("a");
+			const queue: QueueParams = { maxServers: 1, waitMs: 20_000 };
+			// Many acquires keep cwd lookups in flight when the daemon sees the connection close.
+			const abandoned = Array.from({ length: 50 }, () => acquire(dead, server, queue).catch(() => undefined));
+			// Real yield: the requests go out on the next turn; nothing in-process signals they were written.
+			await Bun.sleep(0);
+			dead.close();
+			await Promise.all(abandoned);
+
+			const reservation = await acquire(client, server, { maxServers: 1, waitMs: 5_000 });
+			const session = await connect(client, server, { reservation });
+			await session.initialize();
+			expect((await trackedState(session)).ppid).toBe(client.welcome.daemon.pid);
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);

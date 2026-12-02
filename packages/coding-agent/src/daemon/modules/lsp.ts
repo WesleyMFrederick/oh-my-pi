@@ -368,6 +368,13 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void {
+		// Only the holder of the slot's live reservation may attach: a stale token
+		// (expired, or the slot since reserved by another client) would share the server.
+		if (!this.#gone && (channel === undefined || reservations.get(this.#slot)?.token !== channel)) {
+			throw new Error(
+				`${LSP_RESERVATION_EXPIRED_ERROR}: the reservation for ${this.label} expired before the session attached; acquire again.`,
+			);
+		}
 		const session = new Session(tunnel);
 		if (this.#gone) {
 			releaseReservation(this.#slot, channel);
@@ -912,6 +919,26 @@ class LspServerUnit implements ModuleUnit {
 	}
 }
 
+/** Acquires still awaiting their cwd lookup; a disconnect cancels its connection's entries. */
+const lookups = new Set<{ connectionId: string; cancelled: boolean }>();
+
+/**
+ * Await an acquire's cwd lookup, failing when `client` disconnected meanwhile:
+ * the disconnect hook cannot reach an acquire that holds no waiter or reservation yet.
+ */
+async function lookupWhileConnected<T>(client: ModuleClient, lookup: Promise<T>): Promise<T> {
+	const entry = { connectionId: client.connectionId, cancelled: false };
+	lookups.add(entry);
+	let result: T;
+	try {
+		result = await lookup;
+	} finally {
+		lookups.delete(entry);
+	}
+	if (entry.cancelled) throw new Error("lsp acquire cancelled: client disconnected");
+	return result;
+}
+
 /** Reserve the first instance of `params`' server identity that no session is attached to. */
 async function acquire(context: ModuleContext, params: unknown, client: ModuleClient): Promise<LspAcquireResult> {
 	const server = ServerParams(params);
@@ -919,7 +946,7 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 	if (server.maxServers !== undefined && server.maxServers > 0) {
 		return acquireLimited(server, server.maxServers, client);
 	}
-	const scope = projectScope(await canonicalDir(server.cwd));
+	const scope = projectScope(await lookupWhileConnected(client, canonicalDir(server.cwd)));
 	const identity = muxServerKey(server);
 	// Synchronous from here: concurrent acquires each see the previous one's reservation.
 	for (let index = 0; ; index++) {
@@ -995,9 +1022,9 @@ async function acquireLimited(
 	const seq = nextWaiterSeq++;
 	const previous = arrivals;
 	const dir = canonicalDir(server.cwd);
-	arrivals = previous.then(() => dir);
-	await previous;
-	const scope = projectScope(await dir);
+	const arrived = previous.then(() => dir);
+	arrivals = arrived;
+	const scope = projectScope(await lookupWhileConnected(client, arrived));
 	const identity = muxServerKey(server);
 	const { promise, resolve, reject } = Promise.withResolvers<LspAcquireResult>();
 	const waiter: QueueWaiter = {
@@ -1190,9 +1217,14 @@ export const lspModule: DaemonModule = {
 		const params = UnitParams(request.params);
 		if (params instanceof type.errors) throw new Error(`invalid lsp unit params: ${params.summary}`);
 		const slot = slotKey(request.scope, request.key);
-		// Under a limit a server starts only for a live reservation: one that expired
-		// no longer counts toward the limit, so starting for it could exceed it.
-		if (params.maxServers !== undefined && params.maxServers > 0 && !reservations.has(slot)) {
+		// Under a limit a server starts only for the caller's live reservation: one that
+		// expired no longer counts toward the limit, so starting for it could exceed it,
+		// and one another client took since belongs to that client.
+		if (
+			params.maxServers !== undefined &&
+			params.maxServers > 0 &&
+			reservations.get(slot)?.connectionId !== request.client.connectionId
+		) {
 			throw new Error(
 				`${LSP_RESERVATION_EXPIRED_ERROR}: the reservation for ${request.key} expired before the server opened; acquire again.`,
 			);
@@ -1239,6 +1271,9 @@ export const lspModule: DaemonModule = {
 		);
 	},
 	disconnected(client) {
+		for (const lookup of lookups) {
+			if (lookup.connectionId === client.connectionId) lookup.cancelled = true;
+		}
 		for (const waiter of [...waiters]) {
 			if (waiter.client.connectionId === client.connectionId) {
 				settleWaiter(waiter, "cancelled", new Error("lsp acquire cancelled: client disconnected"));
