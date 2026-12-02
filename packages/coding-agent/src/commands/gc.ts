@@ -21,6 +21,9 @@ export default class Gc extends Command {
 		compress: Flags.boolean({
 			description: "Store idle sessions with filesystem compression in place (APFS, NTFS)",
 		}),
+		"model-calls": Flags.boolean({
+			description: "Rewrite idle sessions' model-call logs to store repeated pieces once",
+		}),
 		strip: Flags.boolean({
 			description:
 				"Strip provider replay data (signatures, encrypted reasoning, cached responses) from idle sessions",
@@ -48,6 +51,7 @@ export default class Gc extends Command {
 				wal: flags.wal,
 				stale: flags.stale,
 				compress: flags.compress,
+				modelCalls: flags["model-calls"],
 				strip: flags.strip,
 				coldArchiveAfterDays: flags["cold-archive-after-days"],
 				retainNewestGlobal: flags["retain-newest-global"],

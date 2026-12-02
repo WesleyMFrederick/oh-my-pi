@@ -10,6 +10,7 @@
 - Added a `judge` frontmatter field for judged (`question`) TTSR rules: it pins the rule to one model selector (e.g. `typesafe/jev-latest`) instead of the `judge` model role, so rules tuned for different judges run side by side. Rules sharing a judge still share one request per output, and a failing judge drops only its own rules' verdicts.
 - Added `whileSkill` / `untilSkill` frontmatter for judged TTSR rules: the rule's question is asked only while the most recently loaded listed skill is a `whileSkill` one (loads are `/skill:<name>` or reading `skill://<name>`), e.g. a requirements-drift check that runs only during `ce-brainstorm`.
 - Added the `maxServers` LSP setting: it caps how many shared language servers the omp daemon runs at once across all sessions, freeing unused or long-idle servers first and otherwise waiting (failing with `LspServerQueueTimeoutError` when none frees in time).
+- Added `omp gc --model-calls`, which rewrites idle sessions' existing model-call logs to store repeated pieces once; each rewrite is checked to read back identically before it replaces the log.
 
 ### Changed
 
