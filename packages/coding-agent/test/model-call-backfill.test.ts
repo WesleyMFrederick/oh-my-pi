@@ -1,0 +1,152 @@
+/**
+ * Contract: `backfillModelCallLog` rewrites an old model-call log into the store-once format
+ * only when the rewrite rebuilds exactly the original lines, and never touches the originals
+ * on a dry run, a concurrent write, or a rebuild mismatch.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { backfillModelCallLog } from "@oh-my-pi/pi-coding-agent/session/model-call-backfill";
+import {
+	appendModelCallRecord,
+	ENCODED_ROW_MARKER,
+	modelCallPiecesPath,
+	readModelCallLog,
+} from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
+
+let dir: string;
+let log: string;
+beforeEach(async () => {
+	dir = await fs.mkdtemp(path.join(os.tmpdir(), "model-call-backfill-"));
+	log = path.join(dir, "session", "model-calls.ndjson");
+	await fs.mkdir(path.dirname(log), { recursive: true });
+});
+afterEach(async () => {
+	await fs.rm(dir, { recursive: true, force: true });
+});
+
+const SYSTEM_PROMPT = "You are omp, a coding agent. Follow the repository rules exactly. 🚀 ".repeat(120);
+const TOOLS = [
+	{ name: "read", description: "Read a file or directory from the workspace. ".repeat(20) },
+	{ name: "bash", description: "Run a shell command. ".repeat(30) },
+];
+const MESSAGES: unknown[] = [
+	{ role: "user", content: `Fix the parser bug ✨ ${"in the tokenizer ".repeat(40)}`, timestamp: 1 },
+	{ role: "assistant", content: [{ type: "text", text: "Looking at the tokenizer first. ".repeat(30) }] },
+	{ role: "user", content: `Now add a test. ${"Cover the edge case. ".repeat(40)}`, timestamp: 4 },
+];
+
+/** Request rows the way the journal serializes them: each call repeats the prompt, tools and history. */
+function requestRows(label: string): string[] {
+	return MESSAGES.map((_message, index) =>
+		JSON.stringify({
+			version: 2,
+			key: `${label}-${index}`,
+			phase: "request",
+			context: { systemPrompt: [SYSTEM_PROMPT], messages: MESSAGES.slice(0, index + 1), tools: TOOLS },
+		}),
+	);
+}
+
+async function scratchDirs(): Promise<string[]> {
+	return (await fs.readdir(path.dirname(log))).filter(name => name.startsWith(".model-calls-backfill-"));
+}
+
+async function snapshot(file: string): Promise<{ bytes: string; mtimeMs: number } | null> {
+	try {
+		return { bytes: await Bun.file(file).text(), mtimeMs: (await fs.stat(file)).mtimeMs };
+	} catch {
+		return null;
+	}
+}
+
+describe("backfillModelCallLog", () => {
+	it("converts an old-format log into a smaller one that reads back identically", async () => {
+		const rows = [...requestRows("old"), '{"version":2,"key":"tiny"}'];
+		await Bun.write(log, `${rows.join("\n")}\n`);
+		const before = Bun.file(log).size;
+
+		const result = await backfillModelCallLog(log, { apply: true });
+
+		expect(result).toMatchObject({ status: "converted", rows: 4, encodedRows: 3, logBytesBefore: before });
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual(rows);
+		expect(Bun.file(log).size).toBeLessThan(before);
+		expect(result.logBytesAfter).toBe(Bun.file(log).size);
+		expect(result.piecesBytesAfter).toBe(Bun.file(modelCallPiecesPath(log)).size);
+		expect((await Bun.file(log).text()).endsWith("\n")).toBe(true);
+		expect(await scratchDirs()).toEqual([]);
+	});
+
+	it("a dry run reports the sizes after conversion without touching the files", async () => {
+		await Bun.write(log, `${requestRows("dry").join("\n")}\n`);
+		const before = await snapshot(log);
+
+		const result = await backfillModelCallLog(log, { apply: false });
+
+		expect(result.status).toBe("would-convert");
+		expect(result.logBytesAfter).toBeLessThan(result.logBytesBefore);
+		expect(result.piecesBytesAfter).toBeGreaterThan(0);
+		expect(await snapshot(log)).toEqual(before);
+		expect(await snapshot(modelCallPiecesPath(log))).toBeNull();
+		expect(await scratchDirs()).toEqual([]);
+	});
+
+	it("converts a mixed log without duplicating its existing pieces", async () => {
+		const marked = requestRows("new");
+		for (const row of marked) await appendModelCallRecord(log, row);
+		// Old-format rows appended after: the system prompt and tools are already stored as pieces.
+		const old = requestRows("old");
+		await fs.appendFile(log, `${old.join("\n")}\n`);
+		const rows = [...marked, ...old];
+
+		const result = await backfillModelCallLog(log, { apply: true });
+
+		expect(result).toMatchObject({ status: "converted", rows: 6, encodedRows: 6 });
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual(rows);
+		const hashes = (await Bun.file(modelCallPiecesPath(log)).text())
+			.split("\n")
+			.filter(Boolean)
+			.map(line => line.slice(0, 32));
+		expect(new Set(hashes).size).toBe(hashes.length);
+	});
+
+	it("keeps a missing final newline", async () => {
+		const rows = requestRows("tail");
+		await Bun.write(log, rows.join("\n"));
+
+		const result = await backfillModelCallLog(log, { apply: true });
+
+		expect(result.status).toBe("converted");
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual(rows);
+		expect((await Bun.file(log).text()).endsWith("\n")).toBe(false);
+	});
+
+	it("leaves the originals alone when the log changes before the swap", async () => {
+		await Bun.write(log, `${requestRows("live").join("\n")}\n`);
+		const late = '{"version":2,"key":"late"}\n';
+
+		const result = await backfillModelCallLog(log, {
+			apply: true,
+			beforeSwap: () => fs.appendFile(log, late),
+		});
+
+		expect(result.status).toBe("changed-during-run");
+		expect(await Bun.file(log).text()).toBe(`${requestRows("live").join("\n")}\n${late}`);
+		expect(await snapshot(modelCallPiecesPath(log))).toBeNull();
+		expect(await scratchDirs()).toEqual([]);
+	});
+
+	it("reports a mismatch and leaves the log alone when a marked row's piece is missing", async () => {
+		const broken = `${ENCODED_ROW_MARKER}{"key":"broken","data":{"\\u0000":"0123456789abcdef0123456789abcdef"}}`;
+		await Bun.write(log, `${[...requestRows("ok"), broken].join("\n")}\n`);
+		const before = await snapshot(log);
+
+		const result = await backfillModelCallLog(log, { apply: true });
+
+		expect(result).toMatchObject({ status: "mismatch", mismatchRow: 3 });
+		expect(await snapshot(log)).toEqual(before);
+		expect(await snapshot(modelCallPiecesPath(log))).toBeNull();
+		expect(await scratchDirs()).toEqual([]);
+	});
+});

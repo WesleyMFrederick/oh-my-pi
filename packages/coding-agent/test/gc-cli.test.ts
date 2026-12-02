@@ -16,7 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { MODEL_CALL_RECORDS_FILE, modelCallRecordsPath } from "@oh-my-pi/pi-coding-agent/session/model-call-journal";
-import { appendModelCallRecord } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
+import { appendModelCallRecord, readModelCallLog } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -2948,6 +2948,57 @@ describe("runGcCommand session compression", () => {
 		expect(await scheduleGcAutoCompress(root)).toBeUndefined();
 		expect(await Bun.file(path.join(root, GC_AUTO_COMPRESS_LOG)).text()).toContain("compress skipped: unsupported");
 		expect(await snapshot(file)).toEqual(before);
+	});
+});
+
+describe("runGcCommand model-call backfill", () => {
+	test("--model-calls rewrites idle logs only with --apply and skips recently written ones", async () => {
+		const prompt = "You are omp. Follow the rules. ".repeat(60);
+		const rows = [1, 2, 3].map(turn =>
+			JSON.stringify({ version: 2, key: `k${turn}`, context: { systemPrompt: [prompt], turn } }),
+		);
+		const idleLog = modelCallRecordsPath(await writeSession(root, "project", Bun.randomUUIDv7(), "complete"))!;
+		const recentLog = modelCallRecordsPath(await writeSession(root, "project", Bun.randomUUIDv7(), "complete"))!;
+		for (const log of [idleLog, recentLog]) await Bun.write(log, `${rows.join("\n")}\n`);
+		await agePath(idleLog);
+		const original = await Bun.file(idleLog).text();
+		const recentBefore = await fs.stat(recentLog);
+
+		const dryRun = await runGcCommand({ flags: { agentDir: root, modelCalls: true } });
+
+		expect(dryRun.modelCalls).toMatchObject({ wouldConvert: 1, converted: 0, skippedRecent: 1, errors: [] });
+		expect(dryRun.modelCalls?.bytesAfter).toBeLessThan(dryRun.modelCalls?.bytesBefore ?? 0);
+		expect(await Bun.file(idleLog).text()).toBe(original);
+
+		const applied = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+		expect(applied.modelCalls).toMatchObject({ wouldConvert: 1, converted: 1, skippedRecent: 1, errors: [] });
+		expect(Bun.file(idleLog).size).toBeLessThan(Buffer.byteLength(original));
+		expect(await Array.fromAsync(readModelCallLog(idleLog))).toEqual(rows);
+		const recentAfter = await fs.stat(recentLog);
+		expect([recentAfter.size, recentAfter.mtimeMs]).toEqual([recentBefore.size, recentBefore.mtimeMs]);
+	});
+
+	test("--model-calls removes scratch dirs a killed run left only with --apply, keeping fresh ones", async () => {
+		const artifacts = (await writeSession(root, "project", Bun.randomUUIDv7(), "complete")).slice(
+			0,
+			-".jsonl".length,
+		);
+		const leftover = path.join(artifacts, ".model-calls-backfill-killed");
+		const fresh = path.join(artifacts, ".model-calls-backfill-running");
+		for (const dir of [leftover, fresh]) await Bun.write(path.join(dir, "model-calls.pieces"), "x".repeat(4096));
+		await agePath(leftover);
+
+		const dryRun = await runGcCommand({ flags: { agentDir: root, modelCalls: true } });
+
+		expect(dryRun.modelCalls).toMatchObject({ leftoverScratchDirs: 1, errors: [] });
+		expect(await fs.exists(leftover)).toBe(true);
+
+		const applied = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+		expect(applied.modelCalls).toMatchObject({ leftoverScratchDirs: 1, errors: [] });
+		expect(await fs.exists(leftover)).toBe(false);
+		expect(await fs.exists(fresh)).toBe(true);
 	});
 });
 

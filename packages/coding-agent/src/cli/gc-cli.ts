@@ -28,6 +28,11 @@ import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
+import {
+	backfillModelCallLog,
+	isModelCallBackfillScratchPath,
+	sweepModelCallBackfillScratch,
+} from "../session/model-call-backfill";
 import { MODEL_CALL_RECORDS_FILE, modelCallRecordsPath } from "../session/model-call-journal";
 import { MODEL_CALL_PIECES_FILE, modelCallPiecesPath } from "../session/model-call-pieces";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
@@ -77,6 +82,8 @@ const MODEL_CALL_PIECES_GLOB = new Bun.Glob(`**/${MODEL_CALL_PIECES_FILE}`);
 const ACTIVE_STATUSES: ReadonlySet<SessionStatus> = new Set(["pending", "interrupted", "unknown"]);
 const DAY_MS = 86_400_000;
 const GC_WRITE_GRACE_MS = 5 * 60_000;
+/** Minimum quiet time before a model-call log is rewritten; a session idle this long is not mid-turn. */
+const MODEL_CALL_IDLE_MS = 10 * 60_000;
 const SESSION_SUFFIX = ".jsonl";
 const COMPRESSED_SESSION_SUFFIX = ".jsonl.gz";
 const GC_LOCK_BREAKER_SUFFIX = ".break";
@@ -101,6 +108,7 @@ export interface GcCommandFlags {
 	wal?: boolean;
 	stale?: boolean;
 	compress?: boolean;
+	modelCalls?: boolean;
 	strip?: boolean;
 	coldArchiveAfterDays?: number;
 	retainNewestGlobal?: number;
@@ -203,6 +211,35 @@ export interface CompressGcResult {
 	errors: string[];
 }
 
+export interface ModelCallsGcResult {
+	/** Session transcripts found. */
+	scanned: number;
+	/** Idle logs whose session a running process still owns. */
+	skippedLive: number;
+	/** Logs or pieces files written too recently to rewrite. */
+	skippedRecent: number;
+	/** Logs read and checked. */
+	logs: number;
+	/** Logs that verified convertible (converted with `--apply`). */
+	wouldConvert: number;
+	converted: number;
+	/** Logs with nothing to store once. */
+	unchanged: number;
+	/** Logs written during the rewrite; left as they were. */
+	changedDuringRun: number;
+	/** Logs whose rewrite did not rebuild identical rows; left as they were. */
+	mismatches: number;
+	/** Logical bytes of the checked logs and their pieces files, before and after. */
+	bytesBefore: number;
+	bytesAfter: number;
+	/** Bytes those files allocate on disk, before and after. */
+	allocatedBefore: number;
+	allocatedAfter: number;
+	/** Scratch directories a killed run left behind; removed with `--apply`. */
+	leftoverScratchDirs: number;
+	errors: string[];
+}
+
 export interface StripGcResult {
 	/** Top-level session transcripts found; archived transcripts are scanned as well. */
 	scanned: number;
@@ -226,6 +263,7 @@ export interface GcResult {
 	blobs?: BlobGcResult;
 	archive?: ArchiveGcResult;
 	compress?: CompressGcResult;
+	modelCalls?: ModelCallsGcResult;
 	wal?: WalGcResult;
 	lockPath: string;
 }
@@ -263,6 +301,7 @@ interface ResolvedGcOptions {
 	runWal: boolean;
 	runStale: boolean;
 	runCompress: boolean;
+	runModelCalls: boolean;
 	runStrip: boolean;
 	coldArchiveAfterDays: number;
 	retainNewestGlobal: number;
@@ -312,6 +351,7 @@ async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<Resol
 		flags.wal === true ||
 		flags.stale === true ||
 		flags.compress === true ||
+		flags.modelCalls === true ||
 		flags.strip === true;
 	const archiveSelected = selected && flags.archive === true;
 	const staleSelected = selected && flags.stale === true;
@@ -342,6 +382,7 @@ async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<Resol
 		runWal: selected ? flags.wal === true : read(cfgGcWal),
 		runStale: selected ? flags.stale === true : read(cfgGcStale),
 		runCompress: selected ? flags.compress === true : read(cfgGcCompress),
+		runModelCalls: selected ? flags.modelCalls === true : false,
 		runStrip: selected ? flags.strip === true : read(cfgGcStrip),
 		coldArchiveAfterDays: numberSetting(
 			flags.coldArchiveAfterDays,
@@ -381,6 +422,7 @@ export function collectGcErrors(result: GcResult): string[] {
 		...(result.blobs?.errors ?? []).map(error => `blobs: ${error}`),
 		...(result.archive?.errors ?? []).map(error => `archive: ${error}`),
 		...(result.compress?.errors ?? []).map(error => `compress: ${error}`),
+		...(result.modelCalls?.errors ?? []).map(error => `model-calls: ${error}`),
 	];
 }
 
@@ -1958,7 +2000,7 @@ async function collectSessionFiles(transcript: string): Promise<string[]> {
 	const files = [transcript];
 	try {
 		for await (const name of ANY_FILE_GLOB.scan({ cwd: artifactsDir, dot: true, onlyFiles: true })) {
-			if (isCompressScratchPath(name)) continue;
+			if (isCompressScratchPath(name) || isModelCallBackfillScratchPath(name)) continue;
 			files.push(path.join(artifactsDir, name));
 		}
 	} catch (error) {
@@ -2107,6 +2149,94 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			result.errors.push(...batch.errors);
 		} catch (error) {
 			result.errors.push(`${transcript}: ${errorMessage(error)}`);
+		} finally {
+			// Held through the rewrite so no omp process resumes the session mid-swap.
+			for (const held of tree?.leases ?? []) held.release();
+		}
+	}
+	return result;
+}
+
+/**
+ * Rewrite idle sessions' model-call logs into the store-once format
+ * ({@link backfillModelCallLog}). A log qualifies once it and its pieces file
+ * have been quiet for {@link MODEL_CALL_IDLE_MS} and no running process holds
+ * the session's lease; the lease is held through the rewrite. A log whose
+ * rewrite does not rebuild identical rows is left alone and reported as an error.
+ */
+async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string): Promise<ModelCallsGcResult> {
+	const sessionsRoot = getSessionsDir(options.agentDir);
+	const result: ModelCallsGcResult = {
+		scanned: 0,
+		skippedLive: 0,
+		skippedRecent: 0,
+		logs: 0,
+		wouldConvert: 0,
+		converted: 0,
+		unchanged: 0,
+		changedDuringRun: 0,
+		mismatches: 0,
+		bytesBefore: 0,
+		bytesAfter: 0,
+		allocatedBefore: 0,
+		allocatedAfter: 0,
+		leftoverScratchDirs: 0,
+		errors: [],
+	};
+	// Archiving can carry a leftover inside an artifact tree into the archive root.
+	result.leftoverScratchDirs = await sweepModelCallBackfillScratch(
+		[sessionsRoot, archiveRoot],
+		options.apply,
+		Date.now() - GC_WRITE_GRACE_MS,
+		result.errors,
+	);
+	const transcripts = await collectTranscriptFiles(sessionsRoot);
+	result.scanned = transcripts.length;
+	const cutoffMs = Date.now() - Math.max(GC_WRITE_GRACE_MS, MODEL_CALL_IDLE_MS);
+	for (const transcript of options.track.each("Scanning model-call logs", transcripts)) {
+		const log = modelCallRecordsPath(transcript);
+		if (!log) continue;
+		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		try {
+			const logStat = await statIfPresent(log);
+			if (!logStat) continue;
+			const piecesStat = await statIfPresent(modelCallPiecesPath(log));
+			if (logStat.mtimeMs > cutoffMs || (piecesStat && piecesStat.mtimeMs > cutoffMs)) {
+				result.skippedRecent += 1;
+				continue;
+			}
+			tree = await tryAcquireSessionTreeLeases(transcript, await collectSessionFiles(transcript));
+			if (tree === null) {
+				result.skippedLive += 1;
+				continue;
+			}
+			const backfill = await backfillModelCallLog(log, { apply: options.apply });
+			result.logs += 1;
+			result.bytesBefore += backfill.logBytesBefore + backfill.piecesBytesBefore;
+			result.bytesAfter += backfill.logBytesAfter + backfill.piecesBytesAfter;
+			result.allocatedBefore += backfill.allocatedBefore;
+			result.allocatedAfter += backfill.allocatedAfter;
+			switch (backfill.status) {
+				case "converted":
+					result.wouldConvert += 1;
+					result.converted += 1;
+					break;
+				case "would-convert":
+					result.wouldConvert += 1;
+					break;
+				case "unchanged":
+					result.unchanged += 1;
+					break;
+				case "changed-during-run":
+					result.changedDuringRun += 1;
+					break;
+				case "mismatch":
+					result.mismatches += 1;
+					result.errors.push(`${log}: row ${backfill.mismatchRow} did not rebuild identically; left unchanged`);
+					break;
+			}
+		} catch (error) {
+			result.errors.push(`${log}: ${errorMessage(error)}`);
 		} finally {
 			// Held through the rewrite so no omp process resumes the session mid-swap.
 			for (const held of tree?.leases ?? []) held.release();
@@ -2516,6 +2646,25 @@ function renderText(result: GcResult): string {
 			if (compress.errors.length > 0) lines.push(`compress errors: ${compress.errors.length}`);
 		}
 	}
+	if (result.modelCalls) {
+		const modelCalls = result.modelCalls;
+		const counts = result.apply
+			? `${modelCalls.converted}/${modelCalls.wouldConvert} logs converted`
+			: `${modelCalls.wouldConvert}/${modelCalls.logs} logs would convert`;
+		lines.push(
+			`model-calls: ${counts}, ${formatBytes(modelCalls.bytesBefore)} -> ${formatBytes(modelCalls.bytesAfter)} (${formatBytes(modelCalls.allocatedBefore)} -> ${formatBytes(modelCalls.allocatedAfter)} on disk)`,
+		);
+		if (modelCalls.skippedLive > 0) lines.push(`model-calls skipped live: ${modelCalls.skippedLive}`);
+		if (modelCalls.skippedRecent > 0) lines.push(`model-calls skipped recent: ${modelCalls.skippedRecent}`);
+		if (modelCalls.changedDuringRun > 0) {
+			lines.push(`model-calls changed during run: ${modelCalls.changedDuringRun}`);
+		}
+		if (modelCalls.leftoverScratchDirs > 0) {
+			const verb = result.apply ? "removed" : "found";
+			lines.push(`model-calls leftover scratch dirs ${verb}: ${modelCalls.leftoverScratchDirs}`);
+		}
+		if (modelCalls.errors.length > 0) lines.push(`model-calls errors: ${modelCalls.errors.length}`);
+	}
 	if (result.wal) {
 		const state = result.wal.checkpointed ? "checkpointed" : "checkpoint dry-run";
 		lines.push(`wal: ${state}, ${formatBytes(result.wal.walBytes)} across ${result.wal.databases.length} dbs`);
@@ -2538,6 +2687,8 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 		if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
 		if (options.runBlobs) next.blobs = await runBlobGc(options, archiveRoot);
 		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
+		// Before compressing, so compression does not spend work on logs this run replaces.
+		if (options.runModelCalls) next.modelCalls = await runModelCallsGc(options, archiveRoot);
 		if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot);
 		if (options.runWal) next.wal = await runWalGc(options);
 		return next;
