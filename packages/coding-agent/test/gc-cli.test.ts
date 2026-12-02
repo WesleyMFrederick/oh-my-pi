@@ -3234,6 +3234,42 @@ describe("runGcCommand model-call backfill", () => {
 		expect(await Bun.file(log).bytes()).toEqual(before);
 	});
 
+	test("--keep-originals refuses a keep subfolder symlinked outside the keep dir before creating anything there", async () => {
+		const keepDir = path.join(root, "kept");
+		const outside = path.join(root, "outside");
+		const { log } = await writeIdleLog("outward");
+		await fs.mkdir(keepDir, { recursive: true });
+		await fs.mkdir(outside, { recursive: true });
+		await fs.symlink(outside, path.join(keepDir, "project"));
+		const before = await Bun.file(log).bytes();
+
+		const result = await runKeeping(keepDir);
+
+		expect(result.modelCalls).toMatchObject({ converted: 0, kept: 0 });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining("resolves outside")]);
+		expect(await fs.readdir(outside)).toEqual([]);
+		expect(await Bun.file(log).bytes()).toEqual(before);
+	});
+
+	test("--keep-originals refuses a symlinked pieces file and replaces nothing", async () => {
+		const keepDir = path.join(root, "kept");
+		const { log } = await writeIdleLog("linkedpieces");
+		const pieces = modelCallPiecesPath(log);
+		const target = path.join(root, "pieces-target");
+		await fs.rename(pieces, target);
+		await fs.symlink(target, pieces);
+		const [logBefore, targetBefore] = await Promise.all([Bun.file(log).bytes(), Bun.file(target).bytes()]);
+
+		const result = await runKeeping(keepDir);
+
+		expect(result.modelCalls).toMatchObject({ converted: 0, kept: 0 });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining(`${pieces} is a symlink`)]);
+		expect(await Bun.file(log).bytes()).toEqual(logBefore);
+		expect(await Bun.file(target).bytes()).toEqual(targetBefore);
+		expect((await fs.lstat(pieces)).isSymbolicLink()).toBe(true);
+		expect(await Array.fromAsync(new Bun.Glob("**/*").scan(keepDir))).toEqual([]);
+	});
+
 	test("--only-sessions reports a listed session's skipped log as an error", async () => {
 		const transcript = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
 		const log = modelCallRecordsPath(transcript)!;
@@ -3251,15 +3287,10 @@ describe("runGcCommand model-call backfill", () => {
 		]);
 	});
 
-	test("--only-sessions reports a listed transcript's log left alone for lacking a session header", async () => {
-		const prompt = "Not a session, just data. ".repeat(60);
-		const rows = [1, 2].map(turn => JSON.stringify({ version: 2, key: `h${turn}`, context: { prompt, turn } }));
+	test("--only-sessions reports a listed .jsonl with no session header as not a session, even with no log", async () => {
 		const notSession = path.join(getSessionsDir(root), "project", "notes.jsonl");
 		await Bun.write(notSession, '{"type":"note","text":"no header"}\n');
 		await agePath(notSession);
-		const logFile = modelCallRecordsPath(notSession)!;
-		await Bun.write(logFile, `${rows.join("\n")}\n`);
-		await agePath(logFile);
 		const list = path.join(root, "only.txt");
 		await Bun.write(list, `${notSession}\n`);
 
@@ -3267,11 +3298,77 @@ describe("runGcCommand model-call backfill", () => {
 			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
 		});
 
-		expect(result.modelCalls).toMatchObject({ scanned: 1, logs: 0, converted: 0, listedMissing: [] });
-		expect(result.modelCalls?.errors).toEqual([
-			`${logFile}: listed in --only-sessions but skipped (no session header)`,
-		]);
-		expect(await Bun.file(logFile).text()).toBe(`${rows.join("\n")}\n`);
+		expect(result.modelCalls).toMatchObject({ scanned: 0, logs: 0, listedMissing: [notSession] });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining(`${notSession}: listed in --only-sessions`)]);
+	});
+
+	test("--only-sessions reports a listed session's symlinked log as skipped", async () => {
+		const transcript = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
+		const log = modelCallRecordsPath(transcript)!;
+		const target = path.join(root, "elsewhere.ndjson");
+		await Bun.write(target, '{"version":2,"key":"linked"}\n');
+		await fs.mkdir(path.dirname(log), { recursive: true });
+		await fs.symlink(target, log);
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${transcript}\n`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ scanned: 1, logs: 0, converted: 0 });
+		expect(result.modelCalls?.errors).toEqual([`${log}: listed in --only-sessions but skipped (symlink)`]);
+	});
+
+	test("--only-sessions removes leftover scratch dirs only under listed sessions", async () => {
+		const listed = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
+		const other = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
+		const [listedScratch, otherScratch] = [listed, other].map(transcript =>
+			path.join(transcript.slice(0, -".jsonl".length), ".model-calls-backfill-killed"),
+		);
+		for (const dir of [listedScratch!, otherScratch!]) {
+			await Bun.write(path.join(dir, ".omp-backfill-owner"), "");
+			await agePath(dir);
+		}
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${listed}\n`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ leftoverScratchDirs: 1, errors: [] });
+		expect(await fs.exists(listedScratch!)).toBe(false);
+		expect(await fs.exists(otherScratch!)).toBe(true);
+	});
+
+	test("--only-sessions and --keep-originals refuse any other phase before archiving anything", async () => {
+		const listed = await writeSession(root, "project", "listed", "complete", { ageDays: 90 });
+		const unlisted = await writeSession(root, "project", "unlisted", "complete", { ageDays: 90 });
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${listed}\n`);
+		const archive = { coldArchiveAfterDays: 30, retainNewestGlobal: 0, retainNewestPerCwd: 0 };
+
+		await expect(
+			runGcCommand({
+				flags: { agentDir: root, modelCalls: true, archive: true, apply: true, onlySessions: list, ...archive },
+			}),
+		).rejects.toThrow("--only-sessions is only valid with --model-calls alone");
+		await expect(
+			runGcCommand({
+				flags: {
+					agentDir: root,
+					modelCalls: true,
+					archive: true,
+					apply: true,
+					keepOriginals: path.join(root, "kept"),
+					...archive,
+				},
+			}),
+		).rejects.toThrow("--keep-originals is only valid with --model-calls --apply alone");
+
+		expect(await fs.exists(listed)).toBe(true);
+		expect(await fs.exists(unlisted)).toBe(true);
 	});
 
 	test("--only-sessions converts only the listed sessions and reports listed paths that are missing", async () => {

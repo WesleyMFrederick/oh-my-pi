@@ -360,20 +360,21 @@ function numberSetting(value: number | undefined, fallback: unknown, defaultValu
 
 async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<ResolvedGcOptions> {
 	const agentDir = path.resolve(flags.agentDir ?? getAgentDir());
-	if (flags.keepOriginals !== undefined && (flags.modelCalls !== true || flags.apply !== true)) {
-		throw new GcOptionError("--keep-originals is only valid with --model-calls --apply");
-	}
-	if (flags.onlySessions !== undefined && flags.modelCalls !== true) {
-		throw new GcOptionError("--only-sessions is only valid with --model-calls");
-	}
-	const selected =
+	const otherPhases =
 		flags.blobs === true ||
 		flags.archive === true ||
 		flags.wal === true ||
 		flags.stale === true ||
 		flags.compress === true ||
-		flags.modelCalls === true ||
 		flags.strip === true;
+	// Both flags scope only the model-call phase, so another phase would act outside them.
+	if (flags.keepOriginals !== undefined && (flags.modelCalls !== true || flags.apply !== true || otherPhases)) {
+		throw new GcOptionError("--keep-originals is only valid with --model-calls --apply alone");
+	}
+	if (flags.onlySessions !== undefined && (flags.modelCalls !== true || otherPhases)) {
+		throw new GcOptionError("--only-sessions is only valid with --model-calls alone");
+	}
+	const selected = otherPhases || flags.modelCalls === true;
 	const archiveSelected = selected && flags.archive === true;
 	const staleSelected = selected && flags.stale === true;
 	const compressSelected = selected && flags.compress === true;
@@ -521,17 +522,46 @@ async function readOnlySessions(file: string): Promise<Set<string>> {
 }
 
 /**
+ * Refuse a kept link whose directory `dir` under `keepDir` would resolve outside it. Walks the
+ * components that already exist, so a symlinked one is caught before `mkdir` follows it.
+ */
+async function checkKeptParent(keepDir: string, dir: string, dest: string, file: string): Promise<void> {
+	let current = keepDir;
+	for (const part of path.relative(keepDir, dir).split(path.sep)) {
+		current = path.join(current, part);
+		if (!(await isSymlink(current))) continue;
+		let real: string | undefined;
+		try {
+			real = await fs.realpath(current);
+		} catch {
+			// A dangling link: mkdir would create its target wherever it points.
+		}
+		if (real === undefined || !isWithin(real, keepDir)) {
+			throw new KeptOriginalConflictError(`${dest} resolves outside ${keepDir}; left ${file} unchanged`);
+		}
+	}
+}
+
+/**
  * Hard-link each of `files` into `keepDir` as `<path under sessionsRoot>@<dev>-<ino>`, so each
  * generation of a file keeps its own name. A link a killed run already made (same inode) counts
- * as kept. Every file is checked before any is linked: a name held by another file, a link that
- * would resolve outside `keepDir`, or a source with other hard links is refused.
+ * as kept. Every file is checked before any is linked: a symlinked source, a name held by another
+ * file, a link that would resolve outside `keepDir`, or a source with other hard links is refused.
  */
 async function linkOriginals(keepDir: string, sessionsRoot: string, files: string[]): Promise<void> {
 	const pending: Array<{ file: string; dest: string }> = [];
 	for (const file of files) {
-		const source = await fs.stat(file, { bigint: true });
+		const source = await fs.lstat(file, { bigint: true });
+		// A kept link to a symlink's target stays writable through the target's own name.
+		if (source.isSymbolicLink()) {
+			throw new KeptOriginalAliasError(
+				`${file} is a symlink; its target could change the kept bytes; left ${file} unchanged`,
+			);
+		}
 		const dest = path.join(keepDir, `${path.relative(sessionsRoot, file)}@${source.dev}-${source.ino}`);
+		await checkKeptParent(keepDir, path.dirname(dest), dest, file);
 		await fs.mkdir(path.dirname(dest), { recursive: true });
+		// Rechecked after mkdir: a component swapped for a symlink in between is still caught.
 		if (!isWithin(await fs.realpath(path.dirname(dest)), keepDir)) {
 			throw new KeptOriginalConflictError(`${dest} resolves outside ${keepDir}; left ${file} unchanged`);
 		}
@@ -597,6 +627,15 @@ async function statIfPresent(target: string) {
 		return await fs.stat(target);
 	} catch (error) {
 		if (codeOf(error) === "ENOENT") return null;
+		throw error;
+	}
+}
+
+async function isSymlink(target: string): Promise<boolean> {
+	try {
+		return (await fs.lstat(target)).isSymbolicLink();
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return false;
 		throw error;
 	}
 }
@@ -2332,25 +2371,37 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		listedMissing: [],
 		errors: [],
 	};
-	// Archiving can carry a leftover inside an artifact tree into the archive root.
-	result.leftoverScratchDirs = await sweepModelCallBackfillScratch(
-		[sessionsRoot, archiveRoot],
-		options.apply,
-		Date.now() - GC_WRITE_GRACE_MS,
-		result.errors,
-	);
 	let transcripts = await collectTranscriptFiles(sessionsRoot);
+	// Archiving can carry a leftover inside an artifact tree into the archive root.
+	let scratchRoots = [sessionsRoot, archiveRoot];
 	if (options.onlySessions) {
 		const listed = options.onlySessions;
-		const found = new Set(transcripts.map(transcript => path.resolve(transcript)));
-		transcripts = transcripts.filter(transcript => listed.has(path.resolve(transcript)));
+		const found = new Set<string>();
+		const sessions: string[] = [];
+		for (const transcript of transcripts) {
+			const resolved = path.resolve(transcript);
+			if (!listed.has(resolved)) continue;
+			// A listed .jsonl without a session header is not a session, with or without a log.
+			if ((await readArtifactSessionId(transcript).catch(() => undefined)) === undefined) continue;
+			found.add(resolved);
+			sessions.push(transcript);
+		}
+		transcripts = sessions;
 		result.listed = listed.size;
 		for (const file of listed) {
 			if (found.has(file)) continue;
 			result.listedMissing.push(file);
 			result.errors.push(`${file}: listed in --only-sessions but not a session transcript under ${sessionsRoot}`);
 		}
+		// Only the listed sessions' trees, where their logs' scratch dirs live.
+		scratchRoots = transcripts.map(sessionArtifactsPath);
 	}
+	result.leftoverScratchDirs = await sweepModelCallBackfillScratch(
+		scratchRoots,
+		options.apply,
+		Date.now() - GC_WRITE_GRACE_MS,
+		result.errors,
+	);
 	result.scanned = transcripts.length;
 	const keepDir = options.keepOriginalsDir;
 	// Pieces first, then the log: the order the swap replaces them in.
@@ -2378,7 +2429,12 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 			const quiet: Array<{ transcript: string; log: string }> = [];
 			for (const file of files) {
 				const log = modelCallRecordsPath(file);
-				if (!log || !present.has(log)) continue;
+				if (!log) continue;
+				if (!present.has(log)) {
+					// The file scan skips symlinks, so a listed session's symlinked log would pass unreported.
+					if (options.onlySessions && (await isSymlink(log))) reportListedSkip(log, "symlink");
+					continue;
+				}
 				if (await isQuiet(log)) quiet.push({ transcript: file, log });
 				else {
 					result.skippedRecent += 1;

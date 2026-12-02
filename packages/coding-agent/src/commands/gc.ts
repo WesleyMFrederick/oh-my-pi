@@ -26,10 +26,11 @@ export default class Gc extends Command {
 		}),
 		"keep-originals": Flags.string({
 			description:
-				"With --model-calls --apply: before replacing each log and pieces file, keep it in this directory as a <path>@<dev>-<ino> hard link",
+				"With --model-calls --apply and no other phase: before replacing each log and pieces file, keep it in this directory as a <path>@<dev>-<ino> hard link",
 		}),
 		"only-sessions": Flags.string({
-			description: "With --model-calls: process only the root transcripts listed in this file, one path per line",
+			description:
+				"With --model-calls and no other phase: process only the root transcripts listed in this file, one path per line",
 		}),
 		strip: Flags.boolean({
 			description:
