@@ -25,9 +25,11 @@ import {
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireResult,
 	lspInstanceKey,
+	MUX_ATTACH_REFUSED_METHOD,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
 	MUX_SERVER_EXITED_METHOD,
+	type MuxAttachRefused,
 	type MuxServerExit,
 	muxServerKey,
 } from "../../lsp/mux/protocol";
@@ -370,22 +372,25 @@ class LspServerUnit implements ModuleUnit {
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void {
 		// Only the holder of the slot's live reservation may attach: a stale token
 		// (expired, or the slot since reserved by another client) would share the server.
+		// Not thrown: the daemon acked the attach already, and a bare close reads as a
+		// server exit the client would remember as an initialization failure.
 		if (!this.#gone && (channel === undefined || reservations.get(this.#slot)?.token !== channel)) {
-			throw new Error(
-				`${LSP_RESERVATION_EXPIRED_ERROR}: the reservation for ${this.label} expired before the session attached; acquire again.`,
+			const refused: MuxAttachRefused = {
+				message: `${LSP_RESERVATION_EXPIRED_ERROR}: the reservation for ${this.label} expired before the session attached; acquire again.`,
+			};
+			logger.warn("LSP attach refused", { label: this.label, connectionId: tunnel.client.connectionId });
+			this.#closeTunnelWith(
+				tunnel,
+				encodeMessageFrame({ jsonrpc: "2.0", method: MUX_ATTACH_REFUSED_METHOD, params: refused }),
 			);
-		}
-		const session = new Session(tunnel);
-		if (this.#gone) {
-			releaseReservation(this.#slot, channel);
-			tunnel.start(
-				() => {},
-				() => {},
-			);
-			if (this.#exitFrame) tunnel.send(this.#exitFrame);
-			tunnel.close();
 			return;
 		}
+		if (this.#gone) {
+			releaseReservation(this.#slot, channel);
+			this.#closeTunnelWith(tunnel, this.#exitFrame);
+			return;
+		}
+		const session = new Session(tunnel);
 		this.#sessions.add(session);
 		// After the session is added: the release pumps the server queue, which would
 		// otherwise see this server as unattached and stop it for a waiter.
@@ -394,6 +399,16 @@ class LspServerUnit implements ModuleUnit {
 			chunk => this.#fromSessionBytes(session, chunk),
 			() => this.#closeSession(session),
 		);
+	}
+
+	/** Close a tunnel no session uses, after its one last frame. */
+	#closeTunnelWith(tunnel: ModuleTunnel, frame: Buffer | undefined): void {
+		tunnel.start(
+			() => {},
+			() => {},
+		);
+		if (frame) tunnel.send(frame);
+		tunnel.close();
 	}
 
 	async stop(reason: string): Promise<void> {
@@ -919,23 +934,35 @@ class LspServerUnit implements ModuleUnit {
 	}
 }
 
-/** Acquires still awaiting their cwd lookup; a disconnect cancels its connection's entries. */
-const lookups = new Set<{ connectionId: string; cancelled: boolean }>();
+/** An acquire awaiting its cwd lookup; a disconnect of its connection settles it at once. */
+interface Lookup {
+	connectionId: string;
+	disconnected: PromiseWithResolvers<void>;
+}
+
+/** Acquires still awaiting their cwd lookup. */
+const lookups = new Set<Lookup>();
+
+function startLookup(client: ModuleClient): Lookup {
+	const lookup = { connectionId: client.connectionId, disconnected: Promise.withResolvers<void>() };
+	lookups.add(lookup);
+	return lookup;
+}
+
+const DISCONNECTED = Symbol("disconnected");
 
 /**
- * Await an acquire's cwd lookup, failing when `client` disconnected meanwhile:
+ * Await an acquire's cwd lookup, failing as soon as its client disconnects:
  * the disconnect hook cannot reach an acquire that holds no waiter or reservation yet.
  */
-async function lookupWhileConnected<T>(client: ModuleClient, lookup: Promise<T>): Promise<T> {
-	const entry = { connectionId: client.connectionId, cancelled: false };
-	lookups.add(entry);
-	let result: T;
+async function lookupWhileConnected<T>(lookup: Lookup, pending: Promise<T>): Promise<T> {
+	let result: T | typeof DISCONNECTED;
 	try {
-		result = await lookup;
+		result = await Promise.race([pending, lookup.disconnected.promise.then((): typeof DISCONNECTED => DISCONNECTED)]);
 	} finally {
-		lookups.delete(entry);
+		lookups.delete(lookup);
 	}
-	if (entry.cancelled) throw new Error("lsp acquire cancelled: client disconnected");
+	if (result === DISCONNECTED) throw new Error("lsp acquire cancelled: client disconnected");
 	return result;
 }
 
@@ -946,7 +973,7 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 	if (server.maxServers !== undefined && server.maxServers > 0) {
 		return acquireLimited(server, server.maxServers, client);
 	}
-	const scope = projectScope(await lookupWhileConnected(client, canonicalDir(server.cwd)));
+	const scope = projectScope(await lookupWhileConnected(startLookup(client), canonicalDir(server.cwd)));
 	const identity = muxServerKey(server);
 	// Synchronous from here: concurrent acquires each see the previous one's reservation.
 	for (let index = 0; ; index++) {
@@ -1020,11 +1047,18 @@ async function acquireLimited(
 	client: ModuleClient,
 ): Promise<LspAcquireResult> {
 	const seq = nextWaiterSeq++;
+	const lookup = startLookup(client);
 	const previous = arrivals;
 	const dir = canonicalDir(server.cwd);
-	const arrived = previous.then(() => dir);
-	arrivals = arrived;
-	const scope = projectScope(await lookupWhileConnected(client, arrived));
+	// Later callers pass this one once its lookup is done or its client disconnected,
+	// never before an earlier caller still looking up.
+	arrivals = previous.then(() => Promise.race([dir, lookup.disconnected.promise]));
+	const scope = projectScope(
+		await lookupWhileConnected(
+			lookup,
+			previous.then(() => dir),
+		),
+	);
 	const identity = muxServerKey(server);
 	const { promise, resolve, reject } = Promise.withResolvers<LspAcquireResult>();
 	const waiter: QueueWaiter = {
@@ -1088,9 +1122,10 @@ function settleWaiter(
 }
 
 /**
- * Grant what the queue can, in arrival order: reuse a free server of the
- * caller's identity, start a new one under the limit, or free a slot by
- * stopping a lingering server or detaching an idle session.
+ * Grant what the queue can, strictly in arrival order: reuse a free server of
+ * the caller's identity, start a new one under the limit, or free a slot by
+ * stopping a lingering server or detaching an idle session. A waiter that
+ * cannot be served yet holds back every waiter behind it.
  */
 function pumpQueue(): void {
 	if (pumping) {
@@ -1101,22 +1136,14 @@ function pumpQueue(): void {
 	try {
 		do {
 			pumpAgain = false;
-			// Each server already on its way out frees one slot for one waiter.
-			let freeing = 0;
-			for (const unit of liveUnits.values()) if (unit.stopping) freeing++;
+			// A server already on its way out frees a slot for the waiter at the head.
+			let freeing = false;
+			for (const unit of liveUnits.values()) if (unit.stopping) freeing = true;
 			for (const waiter of [...waiters]) {
 				if (!waiters.includes(waiter)) continue;
-				const granted = grantSlot(waiter);
-				if (granted) {
-					settleWaiter(waiter, "granted", granted);
-					continue;
-				}
-				if (freeing > 0) {
-					freeing--;
-					continue;
-				}
-				const freed = freeSlot(waiter);
-				if (freed) settleWaiter(waiter, "granted", freed);
+				const granted = grantSlot(waiter) ?? (freeing ? undefined : freeSlot(waiter));
+				if (!granted) break;
+				settleWaiter(waiter, "granted", granted);
 			}
 		} while (pumpAgain);
 	} finally {
@@ -1272,7 +1299,7 @@ export const lspModule: DaemonModule = {
 	},
 	disconnected(client) {
 		for (const lookup of lookups) {
-			if (lookup.connectionId === client.connectionId) lookup.cancelled = true;
+			if (lookup.connectionId === client.connectionId) lookup.disconnected.resolve();
 		}
 		for (const waiter of [...waiters]) {
 			if (waiter.client.connectionId === client.connectionId) {

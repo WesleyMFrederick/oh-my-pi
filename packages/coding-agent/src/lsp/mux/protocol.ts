@@ -10,7 +10,7 @@
  * methods below.
  */
 import type { UnitScope } from "@oh-my-pi/pi-tui/tools/daemon";
-import { stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
 
 /** Daemon unit kind and `call` module name. */
 export const LSP_MODULE_KIND = "lsp";
@@ -69,20 +69,44 @@ export interface MuxServerExit {
 	stderr: string;
 }
 
-const MUX_SERVER_EXIT_PREFIX = `{"jsonrpc":"2.0","method":"${MUX_SERVER_EXITED_METHOD}"`;
+/**
+ * Only frame the module writes on a tunnel whose attach it refused (the
+ * reservation token is stale or expired), before closing it. A bare close
+ * reads as a server exit; this tells the client to acquire again instead.
+ * Params: {@link MuxAttachRefused}; sent with the same key order as
+ * {@link MUX_SERVER_EXITED_METHOD}.
+ */
+export const MUX_ATTACH_REFUSED_METHOD = "omp/muxAttachRefused";
 
-/** Find the server-exit notification at the end of a tunnel's final bytes. */
-export function parseMuxServerExit(tail: string): MuxServerExit | undefined {
-	const start = tail.lastIndexOf(MUX_SERVER_EXIT_PREFIX);
+/** Payload of {@link MUX_ATTACH_REFUSED_METHOD}. */
+export interface MuxAttachRefused {
+	/** Starts with {@link LSP_RESERVATION_EXPIRED_ERROR}`:`. */
+	message: string;
+}
+
+/** Params of the `method` notification at the end of a tunnel's final bytes. */
+function finalNotificationParams(tail: string, method: string): Record<string, unknown> | undefined {
+	const start = tail.lastIndexOf(`{"jsonrpc":"2.0","method":"${method}"`);
 	if (start < 0) return undefined;
 	try {
-		const message = JSON.parse(tail.slice(start)) as { params?: Partial<MuxServerExit> };
-		const params = message.params;
-		if (typeof params?.code !== "number") return undefined;
-		return { code: params.code, stderr: typeof params.stderr === "string" ? params.stderr : "" };
+		const message: unknown = JSON.parse(tail.slice(start));
+		return isRecord(message) && isRecord(message.params) ? message.params : undefined;
 	} catch {
 		return undefined;
 	}
+}
+
+/** Find the server-exit notification at the end of a tunnel's final bytes. */
+export function parseMuxServerExit(tail: string): MuxServerExit | undefined {
+	const params = finalNotificationParams(tail, MUX_SERVER_EXITED_METHOD);
+	if (typeof params?.code !== "number") return undefined;
+	return { code: params.code, stderr: typeof params.stderr === "string" ? params.stderr : "" };
+}
+
+/** Find the attach-refused notification at the end of a tunnel's final bytes. */
+export function parseMuxAttachRefused(tail: string): MuxAttachRefused | undefined {
+	const params = finalNotificationParams(tail, MUX_ATTACH_REFUSED_METHOD);
+	return typeof params?.message === "string" ? { message: params.message } : undefined;
 }
 
 /** Parameters identifying a reusable server process. */

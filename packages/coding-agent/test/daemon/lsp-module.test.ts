@@ -9,6 +9,15 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as daemonClientModule from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { daemonClient, isolateDaemonForSmokeTest, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import type {
+	ChildExit,
+	ManagedChild,
+	ModuleClient,
+	ModuleContext,
+	ModuleTunnel,
+	ModuleUnit,
+} from "@oh-my-pi/pi-coding-agent/daemon/module";
+import { lspModule } from "@oh-my-pi/pi-coding-agent/daemon/modules/lsp";
 import type { DaemonClient, DaemonTunnel } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { encodeMessageFrame, MessageFramer } from "@oh-my-pi/pi-coding-agent/jsonrpc/message-framing";
 import {
@@ -28,6 +37,7 @@ import {
 	type LspServerParams,
 	type LspUnitParams,
 	lspInstanceKey,
+	MUX_ATTACH_REFUSED_METHOD,
 	MUX_SERVER_EXITED_METHOD,
 	muxServerKey,
 } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
@@ -539,6 +549,32 @@ describe("lsp client shared-server connector", () => {
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);
+
+	test(
+		"a refused attach is not remembered as an initialization failure: the next call acquires again and gets a server",
+		async () => {
+			const client = await daemon();
+			const realAttach = client.attach.bind(client);
+			// A token the daemon never issued stands in for one whose reservation expired.
+			vi.spyOn(client, "attach").mockImplementationOnce((unit, _channel, signal) =>
+				realAttach(unit, "stale-token", signal),
+			);
+
+			const error = await getOrCreateClient(fixtureConfig, cwd, 20_000).then(
+				() => undefined,
+				(failure: unknown) => failure,
+			);
+			expect(error instanceof Error ? error.message : String(error)).toStartWith(
+				`${LSP_RESERVATION_EXPIRED_ERROR}:`,
+			);
+
+			const lsp = await getOrCreateClient(fixtureConfig, cwd, 20_000);
+			const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
+			watchedPids.add(state.pid);
+			expect(state.ppid).toBe(client.welcome.daemon.pid);
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
 });
 
 describe("lsp server limit", () => {
@@ -695,7 +731,7 @@ describe("lsp server limit", () => {
 	);
 
 	test(
-		"a stale reservation neither opens nor attaches the instance another client reserved since",
+		"a stale reservation neither opens nor attaches the instance another client reserved since, before or after that client attached",
 		async () => {
 			const client = await daemon();
 			const other = await probeDaemon();
@@ -719,14 +755,28 @@ describe("lsp server limit", () => {
 					`${LSP_RESERVATION_EXPIRED_ERROR}:`,
 				);
 
-				const owner = await attach(other, fresh, params);
+				// The owner opens the unit; until it attaches, its reservation stays held.
+				const owned = await other.open(unit);
+				// The late open adopts the running unit; the daemon refuses the stale token's tunnel.
+				const adopted = await client.open(unit);
+				const early = new LspSession(await client.attach(adopted.unit.id, stale.token));
+				sessions.push(early);
+				await early.closed;
+
+				const owner = new LspSession(await other.attach(owned.unit.id, fresh.token));
+				sessions.push(owner);
 				await owner.initialize();
 				await trackedState(owner);
-				// The late open adopts the running unit; the daemon closes the tunnel the stale token attaches.
-				const opened = await client.open(unit);
-				const intruder = new LspSession(await client.attach(opened.unit.id, stale.token));
-				sessions.push(intruder);
-				await intruder.closed;
+				const late = new LspSession(await client.attach(adopted.unit.id, stale.token));
+				sessions.push(late);
+				await late.closed;
+
+				for (const refused of [early, late]) {
+					expect(refused.messages.map(message => message.method)).toEqual([MUX_ATTACH_REFUSED_METHOD]);
+					expect(refused.messages[0]?.params).toMatchObject({
+						message: expect.stringMatching(new RegExp(`^${LSP_RESERVATION_EXPIRED_ERROR}:`)),
+					});
+				}
 				expect(await owner.request<EchoResult>("fake/echo", { value: "owner" })).toEqual({ value: "owner" });
 			} finally {
 				other.close();
@@ -757,4 +807,188 @@ describe("lsp server limit", () => {
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);
+});
+
+/** The `lsp` module driven in-process: fake server processes and tunnels, every cwd lookup in memory. */
+describe("lsp server queue order", () => {
+	interface FakeChild extends ManagedChild {
+		exit(): void;
+	}
+
+	const queue: QueueParams = { maxServers: 2, waitMs: 60_000 };
+	const children: FakeChild[] = [];
+	const units = new Map<string, ModuleUnit>();
+	let stall: { dir: string; lookup: PromiseWithResolvers<string> } | undefined;
+
+	function fakeChild(): FakeChild {
+		const pid = 1_000_000 + children.length;
+		const exited = Promise.withResolvers<ChildExit>();
+		return {
+			pid,
+			write: () => true,
+			drained: async () => {},
+			onStdout: () => {},
+			onStderr: () => {},
+			exited: exited.promise,
+			kill: () => {},
+			pauseOutput: async () => {},
+			resumeOutput: () => {},
+			state: () => ({ pid, startedAt: 0, stdin: -1, stdout: -1, stderr: -1 }),
+			exit: () => exited.resolve({ exitCode: 0 }),
+		};
+	}
+
+	const context: ModuleContext = {
+		stateDir: "",
+		spawn: () => {
+			const child = fakeChild();
+			children.push(child);
+			return child;
+		},
+		adoptChild: () => undefined,
+		changed: () => {},
+		unit: (scope, key) => units.get(`${JSON.stringify(scope)}\0${key}`),
+	};
+
+	function moduleClient(connectionId: string): ModuleClient {
+		return { connectionId, pid: process.pid, build: "test" };
+	}
+
+	/** Daemon side of a tunnel; `close` ends the session as a client disconnect would. */
+	function fakeTunnel(client: ModuleClient): ModuleTunnel {
+		let onClose: (() => void) | undefined;
+		let open = true;
+		return {
+			client,
+			send: () => true,
+			drained: async () => {},
+			start: (_onData, close) => {
+				onClose = close;
+			},
+			close: () => {
+				if (!open) return;
+				open = false;
+				onClose?.();
+			},
+		};
+	}
+
+	function server(name: string): LspServerParams {
+		return { command: "fake-ls", args: [], cwd, env: { FAKE_LS_FLAVOR: name } };
+	}
+
+	async function acquireIn(client: ModuleClient, params: LspServerParams): Promise<LspAcquireResult> {
+		return (await lspModule.call?.(
+			context,
+			LSP_ACQUIRE_METHOD,
+			{ ...params, ...queue },
+			client,
+			undefined,
+		)) as LspAcquireResult;
+	}
+
+	/** Acquire, start and attach `params`' server for `client`. */
+	async function startServer(
+		client: ModuleClient,
+		params: LspServerParams,
+	): Promise<{ tunnel: ModuleTunnel; child: FakeChild }> {
+		const reservation = await acquireIn(client, params);
+		const spawned = children.length;
+		const unit = await lspModule.open(context, {
+			unitId: reservation.key,
+			scope: reservation.scope,
+			key: reservation.key,
+			params: { ...params, spawnEnv: {}, maxServers: queue.maxServers },
+			client,
+		});
+		units.set(`${JSON.stringify(reservation.scope)}\0${reservation.key}`, unit);
+		const tunnel = fakeTunnel(client);
+		await unit.attach(tunnel, reservation.token);
+		const child = children[spawned];
+		if (!child) throw new Error("the module started no server process");
+		return { tunnel, child };
+	}
+
+	/** Nothing here waits on I/O: one timer turn runs every pending promise job. */
+	function drain(): Promise<void> {
+		return Bun.sleep(0);
+	}
+
+	beforeEach(() => {
+		vi.spyOn(fs, "realpath").mockImplementation((async (target: string) =>
+			stall && target === stall.dir ? stall.lookup.promise : target) as typeof fs.realpath);
+	});
+
+	afterEach(async () => {
+		stall?.lookup.resolve(stall.dir);
+		stall = undefined;
+		await lspModule.dispose?.();
+		for (const child of children.splice(0)) child.exit();
+		units.clear();
+		await drain();
+	});
+
+	test("a client disconnecting during a stalled cwd lookup fails its acquire at once and lets later callers in, in call order", async () => {
+		const gone = moduleClient("gone");
+		stall = { dir: path.join(cwd, "stalled"), lookup: Promise.withResolvers<string>() };
+		const abandoned = acquireIn(gone, { ...server("a"), cwd: stall.dir });
+		const first = acquireIn(moduleClient("first"), server("a"));
+		const second = acquireIn(moduleClient("second"), server("b"));
+		const thirdClient = moduleClient("third");
+		const third = acquireIn(thirdClient, server("c"));
+
+		const settled = { abandoned: false, first: false, second: false };
+		let abandonedError: unknown;
+		abandoned.then(
+			() => {
+				settled.abandoned = true;
+			},
+			error => {
+				settled.abandoned = true;
+				abandonedError = error;
+			},
+		);
+		const markSettled = (name: "first" | "second") => () => {
+			settled[name] = true;
+		};
+		first.then(markSettled("first"), markSettled("first"));
+		second.then(markSettled("second"), markSettled("second"));
+
+		lspModule.disconnected?.(gone);
+		await drain();
+		// Checked synchronously, so a regression that leaves these pending fails instead of hanging.
+		expect(settled).toEqual({ abandoned: true, first: true, second: true });
+		expect(String(abandonedError)).toContain("client disconnected");
+		// The limit is 2: the two callers right after the abandoned one get it, in call order.
+		expect((await first).key).toBe(lspInstanceKey(muxServerKey(server("a")), 0));
+		expect((await second).key).toBe(lspInstanceKey(muxServerKey(server("b")), 0));
+		// The third caller waits in the queue until its client leaves.
+		lspModule.disconnected?.(thirdClient);
+		await expect(third).rejects.toThrow("client disconnected");
+	}, 5_000);
+
+	test("a waiter for a server still stopping holds back a later waiter that a freed server would suit", async () => {
+		const a = await startServer(moduleClient("a"), server("a"));
+		const b = await startServer(moduleClient("b"), server("b"));
+		const granted: string[] = [];
+		a.tunnel.close();
+		// The head waiter needs a slot at the limit: it stops lingering server a and waits for it to exit.
+		const head = acquireIn(moduleClient("c"), server("c")).then(reservation => {
+			granted.push("c");
+			return reservation;
+		});
+		await drain();
+		b.tunnel.close();
+		const later = acquireIn(moduleClient("d"), server("b")).then(reservation => {
+			granted.push("b");
+			return reservation;
+		});
+		await drain();
+		expect(granted).toEqual([]);
+
+		a.child.exit();
+		const [, laterReservation] = await Promise.all([head, later]);
+		expect(granted).toEqual(["c", "b"]);
+		expect(laterReservation.key).toBe(lspInstanceKey(muxServerKey(server("b")), 0));
+	}, 5_000);
 });

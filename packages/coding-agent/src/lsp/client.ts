@@ -25,7 +25,9 @@ import {
 	type LspUnitParams,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
+	type MuxAttachRefused,
 	type MuxServerExit,
+	parseMuxAttachRefused,
 	parseMuxServerExit,
 } from "./mux/protocol";
 import {
@@ -205,6 +207,7 @@ function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTranspor
 	const exited = Promise.withResolvers<number>();
 	let exitCode: number | null = null;
 	let serverExit: MuxServerExit | undefined;
+	let attachRefused: MuxAttachRefused | undefined;
 	let needDrain = false;
 	let closed = false;
 	const tail: Uint8Array[] = [];
@@ -227,7 +230,9 @@ function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTranspor
 					} catch {
 						// already errored/closed
 					}
-					serverExit = parseMuxServerExit(Buffer.concat(tail).toString("utf-8"));
+					const finalBytes = Buffer.concat(tail).toString("utf-8");
+					serverExit = parseMuxServerExit(finalBytes);
+					attachRefused = parseMuxAttachRefused(finalBytes);
 					tail.length = 0;
 					release();
 					exitCode = serverExit?.code ?? 0;
@@ -257,6 +262,9 @@ function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTranspor
 		},
 		pid: tunnel.unit.pids[0],
 		sharedMux: true,
+		get attachRefused() {
+			return attachRefused?.message;
+		},
 		kill() {
 			tunnel.close();
 		},
@@ -1675,8 +1683,9 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble, except a
 		// server-limit queue timeout: a private spawn would bypass the limit.
 		let proc: LspTransport | null = null;
-		// The queue wait and initialize share the caller's one init budget.
-		const connectStartedAt = Date.now();
+		// Under a `maxServers` limit the acquire may queue, so the queue wait and initialize
+		// share the caller's one init budget; without one initialize keeps the whole budget.
+		const connectStartedAt = (getConfig(cwd).maxServers ?? 0) > 0 ? Date.now() : undefined;
 		if (isSharedLspEnabled() && command === baseCommand) {
 			try {
 				proc = await connectSharedLspTransport({
@@ -1744,7 +1753,10 @@ export async function getOrCreateClient(
 					.trim();
 				const code = proc.exitCode;
 				const err = new Error(
-					stderr ? `LSP server exited (code ${code}): ${stderr}` : `LSP server exited unexpectedly (code ${code})`,
+					proc.attachRefused ??
+						(stderr
+							? `LSP server exited (code ${code}): ${stderr}`
+							: `LSP server exited unexpectedly (code ${code})`),
 				);
 				for (const pending of client.pendingRequests.values()) {
 					pending.reject(err);
@@ -1771,7 +1783,9 @@ export async function getOrCreateClient(
 					workspaceFolders: currentWorkspaceFolders(client),
 				},
 				signal,
-				initTimeoutMs === undefined ? undefined : Math.max(1, initTimeoutMs - (Date.now() - connectStartedAt)),
+				initTimeoutMs === undefined || connectStartedAt === undefined
+					? initTimeoutMs
+					: Math.max(1, initTimeoutMs - (Date.now() - connectStartedAt)),
 			)) as { capabilities?: unknown };
 
 			if (!initResult) {
@@ -1812,7 +1826,13 @@ export async function getOrCreateClient(
 			// caller-shortened deadline (warmup/writethrough) and caller-signal
 			// aborts are transient — the server may simply be slow or the user may
 			// have cancelled, so a later call with a fresh deadline should retry.
-			if (!signal?.aborted && !(initTimeoutMs !== undefined && message.includes("timed out"))) {
+			// So is a refused shared attach: its reservation went stale, and the
+			// next call acquires a fresh one.
+			if (
+				!signal?.aborted &&
+				proc.attachRefused === undefined &&
+				!(initTimeoutMs !== undefined && message.includes("timed out"))
+			) {
 				initFailures.set(key, { at: Date.now(), message });
 			}
 			throw err;
