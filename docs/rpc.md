@@ -833,6 +833,9 @@ with an existing non-host tool. When the session was launched with a tool
 maximum (an agent's `tools` list via `--agent`, or an explicit `--tools` list),
 host tools whose names are outside it are withheld: never registered or enabled,
 omitted from `toolNames`, listed in `withheldToolNames`, and logged as a warning.
+In RPC mode `--tools` may name host tools the session will receive later (for
+example `--tools read,read_board`); startup rejects only built-in tools that are
+unavailable in the session.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.

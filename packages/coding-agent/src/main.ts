@@ -2730,7 +2730,11 @@ export async function runRootCommand(
 
 			const sessionToolNames = session.getAllToolNames();
 			try {
-				validateToolNames(initialArgs.tools, sessionToolNames);
+				// RPC hosts register their own tools later through `set_host_tools`, so `--tools`
+				// may name them; the list then bounds which host tools the session keeps.
+				validateToolNames(initialArgs.tools, sessionToolNames, {
+					allowHostToolNames: mode === "rpc" || mode === "rpc-ui",
+				});
 			} catch (error) {
 				await session.dispose();
 				// With no working eval backend, `--tools eval` is rejected here, before the startup
