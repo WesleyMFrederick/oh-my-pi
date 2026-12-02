@@ -193,13 +193,21 @@ class Session {
 	initialized = false;
 	closed = false;
 	lastActivity = Date.now();
+	/**
+	 * When a frame last went to this session: a wait for pushed diagnostics has
+	 * no request in flight, but the server is still talking to it. Not
+	 * {@link lastActivity}, which picks the session a server request goes to.
+	 */
+	lastSent = 0;
 
 	constructor(tunnel: ModuleTunnel) {
 		this.tunnel = tunnel;
 	}
 
 	send(message: RpcMessage): void {
-		if (!this.closed) this.tunnel.send(encodeMessageFrame(message));
+		if (this.closed) return;
+		this.lastSent = Date.now();
+		this.tunnel.send(encodeMessageFrame(message));
 	}
 }
 
@@ -345,7 +353,7 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	/**
-	 * Latest activity of the attached sessions when every one of them could be
+	 * Latest activity of the attached sessions, frames sent to them included, when every one of them could be
 	 * detached (nothing in flight in either direction); undefined when none is
 	 * attached, one is busy, or the server is going away.
 	 */
@@ -355,7 +363,7 @@ class LspServerUnit implements ModuleUnit {
 		for (const session of this.#sessions) {
 			if (this.#initializeWaiters.has(session)) return undefined;
 			for (const pending of session.pendingClientRequests.values()) if (pending.relay) return undefined;
-			latest = Math.max(latest, session.lastActivity);
+			latest = Math.max(latest, session.lastActivity, session.lastSent);
 		}
 		for (const pending of this.#pending.values()) {
 			if (pending.session && !pending.drop && this.#sessions.has(pending.session)) return undefined;
@@ -860,6 +868,7 @@ class LspServerUnit implements ModuleUnit {
 		for (const session of this.#sessions) {
 			if (!session.initialized || session.closed) continue;
 			data ??= encodeMessageFrame(message);
+			session.lastSent = Date.now();
 			session.tunnel.send(data);
 		}
 	}
@@ -969,8 +978,6 @@ function startLookup(client: ModuleClient): Lookup {
 }
 
 const DISCONNECTED = Symbol("disconnected");
-/** A limited acquire's wait ran out before its cwd lookup finished. */
-const EXPIRED = Symbol("expired");
 
 /**
  * Await an acquire's cwd lookup, failing as soon as its client disconnects:
@@ -1035,11 +1042,10 @@ function liveCount(): number {
 	return live;
 }
 
-/** An acquire waiting for a server slot under the limit. */
+/** An acquire waiting for a server slot under the limit, in arrival order: first come, first served. */
 interface QueueWaiter {
-	/** Arrival order; the queue is first come, first served. */
-	seq: number;
-	scope: UnitScope;
+	/** Project scope of the canonical cwd; undefined while the cwd lookup runs, which holds the queue. */
+	scope?: UnitScope;
 	identity: string;
 	label: string;
 	cwd: string;
@@ -1047,85 +1053,65 @@ interface QueueWaiter {
 	idleDetachMs: number;
 	client: ModuleClient;
 	enqueuedAt: number;
-	/** Not granted on arrival: its outcome is logged. */
+	/** Not granted once its cwd lookup finished: every outcome is logged, as is any failure. */
 	waited: boolean;
-	timer?: NodeJS.Timeout;
+	timer: NodeJS.Timeout;
 	resolve(result: LspAcquireResult): void;
 	reject(error: Error): void;
 }
 
+/** A waiter whose cwd lookup finished: the queue can serve it. */
+type ReadyWaiter = QueueWaiter & { scope: UnitScope };
+
+function isReady(waiter: QueueWaiter): waiter is ReadyWaiter {
+	return waiter.scope !== undefined;
+}
+
 const waiters: QueueWaiter[] = [];
-let nextWaiterSeq = 0;
-/** Limited acquires enter the queue in call order even though their cwd lookups race. */
-let arrivals: Promise<unknown> = Promise.resolve();
 let pumping = false;
 let pumpAgain = false;
 let recheckTimer: NodeJS.Timeout | undefined;
 
-async function acquireLimited(
+function acquireLimited(
 	server: typeof ServerParams.infer,
 	limit: number,
 	client: ModuleClient,
 ): Promise<LspAcquireResult> {
-	const seq = nextWaiterSeq++;
-	const startedAt = Date.now();
-	const waitMs = server.waitMs ?? DEFAULT_QUEUE_WAIT_MS;
-	const lookup = startLookup(client);
-	const previous = arrivals;
-	const dir = canonicalDir(server.cwd);
-	// The caller's wait covers the cwd lookup too: a stalled lookup (a dead mount)
-	// fails this acquire within its budget instead of holding every later caller.
-	const expired = Promise.withResolvers<typeof EXPIRED>();
-	const deadline = setTimeout(() => expired.resolve(EXPIRED), waitMs);
-	// Later callers pass this one once its lookup is done, its client disconnected or
-	// its wait ran out, never before an earlier caller still looking up.
-	arrivals = previous.then(() => Promise.race([dir, lookup.disconnected.promise, expired.promise]));
-	let looked: string | typeof EXPIRED;
-	try {
-		looked = await lookupWhileConnected(lookup, Promise.race([previous.then(() => dir), expired.promise]));
-	} finally {
-		clearTimeout(deadline);
-	}
-	if (looked === EXPIRED) {
-		const waitedSeconds = Number(((Date.now() - startedAt) / 1_000).toFixed(1));
-		throw new Error(
-			`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}: The working directory lookup for ${server.cwd} did not finish; waited ${waitedSeconds} s. Try again or pass a larger timeout.`,
-		);
-	}
-	const scope = projectScope(looked);
 	const identity = muxServerKey(server);
 	const { promise, resolve, reject } = Promise.withResolvers<LspAcquireResult>();
+	// Queued on arrival, so call order is queue order; the wait covers the cwd lookup too:
+	// a stalled lookup (a dead mount) fails this acquire within its budget.
 	const waiter: QueueWaiter = {
-		seq,
-		scope,
 		identity,
 		label: serverLabel(server.command, identity),
 		cwd: server.cwd,
 		limit,
 		idleDetachMs: server.idleDetachMs ?? IDLE_DETACH_MS,
 		client,
-		enqueuedAt: startedAt,
+		enqueuedAt: Date.now(),
 		waited: false,
-		resolve,
-		reject,
-	};
-	const after = waiters.findIndex(other => other.seq > seq);
-	waiters.splice(after < 0 ? waiters.length : after, 0, waiter);
-	pumpQueue();
-	if (waiters.includes(waiter)) {
-		waiter.waited = true;
-		const remainingMs = Math.max(0, waitMs - (Date.now() - startedAt));
-		waiter.timer = setTimeout(() => {
+		timer: setTimeout(() => {
 			const waitedSeconds = Number(((Date.now() - waiter.enqueuedAt) / 1_000).toFixed(1));
+			const reason = waiter.scope
+				? `All ${limit} language servers are in use`
+				: `The working directory lookup for ${server.cwd} did not finish`;
 			settleWaiter(
 				waiter,
 				"expired",
-				new Error(
-					`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}: All ${limit} language servers are in use; waited ${waitedSeconds} s. Try again or pass a larger timeout.`,
-				),
+				new Error(`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}: ${reason}; waited ${waitedSeconds} s. Try again later.`),
 			);
-		}, remainingMs);
-	}
+		}, server.waitMs ?? DEFAULT_QUEUE_WAIT_MS),
+		resolve,
+		reject,
+	};
+	waiters.push(waiter);
+	void canonicalDir(server.cwd).then(dir => {
+		// Expired or its client disconnected during the lookup.
+		if (!waiters.includes(waiter)) return;
+		waiter.scope = projectScope(dir);
+		pumpQueue();
+		if (waiters.includes(waiter)) waiter.waited = true;
+	});
 	return promise;
 }
 
@@ -1138,7 +1124,7 @@ function settleWaiter(
 	if (index < 0) return;
 	waiters.splice(index, 1);
 	clearTimeout(waiter.timer);
-	if (waiter.waited) {
+	if (waiter.waited || outcome !== "granted") {
 		logger.info("LSP server queue wait", {
 			label: waiter.label,
 			cwd: waiter.cwd,
@@ -1151,8 +1137,11 @@ function settleWaiter(
 			outcome,
 		});
 	}
-	if (result instanceof Error) waiter.reject(result);
-	else waiter.resolve(result);
+	if (result instanceof Error) {
+		waiter.reject(result);
+		// A waiter that held the head may have been all that blocked the ones behind it.
+		pumpQueue();
+	} else waiter.resolve(result);
 }
 
 /**
@@ -1176,6 +1165,7 @@ function pumpQueue(): void {
 			for (const unit of liveUnits.values()) if (unit.freeing) freeing = true;
 			for (const waiter of [...waiters]) {
 				if (!waiters.includes(waiter)) continue;
+				if (!isReady(waiter)) break;
 				const granted = grantSlot(waiter) ?? (freeing ? undefined : freeSlot(waiter));
 				if (!granted) break;
 				settleWaiter(waiter, "granted", granted);
@@ -1194,7 +1184,7 @@ function pumpQueue(): void {
 }
 
 /** A free instance of the waiter's identity, or a new one while under the limit. */
-function grantSlot(waiter: QueueWaiter): LspAcquireResult | undefined {
+function grantSlot(waiter: ReadyWaiter): LspAcquireResult | undefined {
 	// Any free instance, not only one below the first unused index: instance 0 may
 	// have exited while instance 1 lingers.
 	const prefix = `${scopeKey(waiter.scope)}\0`;
@@ -1223,7 +1213,7 @@ function isInstanceOf(key: string, identity: string): boolean {
  * handed over (the returned reservation); any other is stopped and its exit
  * pumps the queue again.
  */
-function freeSlot(waiter: QueueWaiter): LspAcquireResult | undefined {
+function freeSlot(waiter: ReadyWaiter): LspAcquireResult | undefined {
 	let lingering: LspServerUnit | undefined;
 	for (const unit of liveUnits.values()) {
 		if (!unit.available || reservations.has(unit.slot)) continue;
@@ -1346,7 +1336,11 @@ export const lspModule: DaemonModule = {
 		}
 	},
 	async dispose() {
+		// Held as if pumping: a cancelled head must not grant the waiter behind it.
+		pumping = true;
 		for (const waiter of [...waiters]) settleWaiter(waiter, "cancelled", new Error("lsp daemon module disposed"));
+		pumping = false;
+		pumpAgain = false;
 		clearTimeout(recheckTimer);
 		recheckTimer = undefined;
 		for (const slot of reservations.keys()) releaseReservation(slot);

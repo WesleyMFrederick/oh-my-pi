@@ -1040,4 +1040,221 @@ describe("lsp server queue order", () => {
 		b.child.exit();
 		expect((await head).key).toBe(lspInstanceKey(muxServerKey(server("c")), 0));
 	}, 5_000);
+
+	test("random schedules of arrivals, releases, disconnects, stalls and server exits keep the limit, the order and every wait", async () => {
+		const limit = queue.maxServers ?? 0;
+		/** The queue's periodic recheck interval, plus slack for timer jitter. */
+		const recheckMs = 1_000;
+		const slackMs = 250;
+		for (const seed of [1, 2, 3, 4, 5]) {
+			let state = seed;
+			// mulberry32: a fixed seed replays the same schedule.
+			const random = (): number => {
+				state = (state + 0x6d2b79f5) | 0;
+				let t = Math.imul(state ^ (state >>> 15), 1 | state);
+				t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+				return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+			};
+			const pick = <T>(items: readonly T[]): T | undefined => items[Math.floor(random() * items.length)];
+
+			interface Attached {
+				client: ModuleClient;
+				tunnel: ModuleTunnel;
+				child: FakeChild;
+				inFlight: boolean;
+				closedByTest: boolean;
+			}
+			interface Acquire {
+				arrival: number;
+				client: ModuleClient;
+				startedAt: number;
+				waitMs: number;
+				settled: boolean;
+			}
+			const exited = new Set<FakeChild>();
+			const stopping = new Set<FakeChild>();
+			const unitChild = new Map<ModuleUnit, FakeChild>();
+			const attached: Attached[] = [];
+			const acquires: Acquire[] = [];
+			const grants: number[] = [];
+			const violations: string[] = [];
+			const alive = () => children.filter(child => !exited.has(child));
+			const exitChild = (child: FakeChild) => {
+				if (exited.has(child)) return;
+				exited.add(child);
+				child.exit();
+			};
+			const closeByTest = (entry: Attached) => {
+				entry.closedByTest = true;
+				entry.tunnel.close();
+			};
+
+			const attach = (client: ModuleClient, unit: ModuleUnit, token: string, child: FakeChild) => {
+				const hooks: { data?: (chunk: Uint8Array) => void; close?: () => void; entry?: Attached } = {};
+				let open = true;
+				const tunnel: ModuleTunnel = {
+					client,
+					send: () => true,
+					drained: async () => {},
+					start: (data, close) => {
+						hooks.data = data;
+						hooks.close = close;
+					},
+					close: () => {
+						if (!open) return;
+						open = false;
+						// The module closing a tunnel to a live server is an idle detach.
+						const entry = hooks.entry;
+						if (entry && !entry.closedByTest && entry.inFlight && !exited.has(child)) {
+							violations.push(`seed ${seed}: detached ${client.connectionId} with a request in flight`);
+						}
+						hooks.close?.();
+						if (entry) attached.splice(attached.indexOf(entry), 1);
+					},
+				};
+				unit.attach(tunnel, token);
+				// Refused (the reservation went with its client) or the server already gone.
+				if (!open) return;
+				const entry: Attached = { client, tunnel, child, inFlight: false, closedByTest: false };
+				hooks.entry = entry;
+				attached.push(entry);
+				if (random() < 0.5) {
+					// The fake server never answers: this session stays busy until it leaves.
+					entry.inFlight = true;
+					hooks.data?.(encodeMessageFrame({ jsonrpc: "2.0", id: 1, method: "textDocument/hover", params: {} }));
+				}
+			};
+
+			const onGrant = async (client: ModuleClient, params: LspServerParams, reservation: LspAcquireResult) => {
+				const id = `${JSON.stringify(reservation.scope)}\0${reservation.key}`;
+				let unit = units.get(id);
+				let child = unit && unitChild.get(unit);
+				if (!unit || !child || exited.has(child)) {
+					const spawned = children.length;
+					try {
+						unit = await lspModule.open(context, {
+							unitId: reservation.key,
+							scope: reservation.scope,
+							key: reservation.key,
+							params: { ...params, spawnEnv: {}, maxServers: limit },
+							client,
+						});
+					} catch {
+						// The client disconnected between its grant and the open.
+						return;
+					}
+					child = children[spawned];
+					if (!child) throw new Error("the module started no server process");
+					const started = child;
+					void started.shutdownRequested.then(() => stopping.add(started));
+					unitChild.set(unit, started);
+					units.set(id, unit);
+					if (alive().length > limit) violations.push(`seed ${seed}: ${alive().length} servers alive`);
+				}
+				attach(client, unit, reservation.token, child);
+			};
+
+			const arrive = () => {
+				const arrival = acquires.length;
+				const client = moduleClient(`seed${seed}-${arrival}`);
+				let params = server(pick(["a", "b", "c"]) ?? "a");
+				if (!stall && random() < 0.15) {
+					stall = { dir: path.join(cwd, `stalled-${arrival}`), lookup: Promise.withResolvers<string>() };
+					params = { ...params, cwd: stall.dir };
+				}
+				const waitMs = random() < 0.3 ? 20 : 60_000;
+				const entry: Acquire = { arrival, client, startedAt: performance.now(), waitMs, settled: false };
+				acquires.push(entry);
+				void acquireIn(client, params, { waitMs, idleDetachMs: 0 }).then(
+					reservation => {
+						entry.settled = true;
+						grants.push(arrival);
+						return onGrant(client, params, reservation);
+					},
+					() => {
+						entry.settled = true;
+					},
+				);
+			};
+
+			const unstall = () => {
+				stall?.lookup.resolve(stall.dir);
+				stall = undefined;
+			};
+
+			const checkWaits = () => {
+				const now = performance.now();
+				for (const entry of acquires) {
+					if (!entry.settled && now - entry.startedAt > entry.waitMs + recheckMs + slackMs) {
+						violations.push(`seed ${seed}: acquire ${entry.arrival} unsettled past its wait`);
+					}
+				}
+			};
+
+			for (let step = 0; step < 60; step++) {
+				const roll = random();
+				if (roll < 0.35) {
+					arrive();
+				} else if (roll < 0.5) {
+					const entry = pick(attached);
+					if (entry) closeByTest(entry);
+				} else if (roll < 0.6) {
+					const client = pick([
+						...attached.map(entry => entry.client),
+						...acquires.filter(entry => !entry.settled).map(entry => entry.client),
+					]);
+					if (client) {
+						for (const entry of attached.filter(entry => entry.client === client)) closeByTest(entry);
+						lspModule.disconnected?.(client);
+					}
+				} else if (roll < 0.75) {
+					const child = pick([...stopping].filter(child => !exited.has(child)));
+					if (child) exitChild(child);
+				} else if (roll < 0.85) {
+					const child = pick(alive());
+					if (child) exitChild(child);
+				} else if (roll < 0.95) {
+					unstall();
+				}
+				await drain();
+				if (alive().length > limit) violations.push(`seed ${seed}: ${alive().length} servers alive`);
+				checkWaits();
+			}
+
+			// Quiet: no new arrivals; stopped servers exit; then one recheck tick passes.
+			unstall();
+			const settleStops = async () => {
+				for (let round = 0; round < 20; round++) {
+					const pendingStops = [...stopping].filter(child => !exited.has(child));
+					if (pendingStops.length === 0) return;
+					for (const child of pendingStops) exitChild(child);
+					await drain();
+				}
+			};
+			await settleStops();
+			// Real time on purpose: the queue's wait and recheck timers are the module's own;
+			// this outlasts the 20 ms waits and one recheck tick.
+			await Bun.sleep(recheckMs + slackMs + 100);
+			await settleStops();
+			checkWaits();
+			// A waiter still queued is not grantable: every slot holds a server whose session is mid-request.
+			if (acquires.some(entry => !entry.settled)) {
+				const live = alive();
+				const busy = live.filter(child => attached.some(entry => entry.child === child && entry.inFlight));
+				if (live.length !== limit || busy.length !== live.length) {
+					violations.push(
+						`seed ${seed}: a waiter stays queued with ${busy.length} of ${live.length} servers busy`,
+					);
+				}
+			}
+			expect(violations).toEqual([]);
+			expect(grants).toEqual([...grants].sort((left, right) => left - right));
+
+			await lspModule.dispose?.();
+			for (const entry of [...attached]) closeByTest(entry);
+			for (const child of children.splice(0)) exitChild(child);
+			units.clear();
+			await drain();
+		}
+	}, 30_000);
 });
