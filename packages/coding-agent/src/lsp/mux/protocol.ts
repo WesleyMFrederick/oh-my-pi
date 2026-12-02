@@ -18,10 +18,21 @@ export const LSP_MODULE_KIND = "lsp";
 export const LSP_MODULE_VERSION = 1;
 
 /**
- * `call("lsp", LSP_ACQUIRE_METHOD, LspServerParams)`: reserve the first free
- * instance of the server identity. Result: {@link LspAcquireResult}.
+ * `call("lsp", LSP_ACQUIRE_METHOD, LspAcquireParams)`: reserve the first free
+ * instance of the server identity. Result: {@link LspAcquireResult}. With a
+ * server limit the call may wait for a slot; one that never frees rejects
+ * with a message starting {@link LSP_SERVER_QUEUE_TIMEOUT_ERROR}`:`.
  */
 export const LSP_ACQUIRE_METHOD = "acquire";
+
+/** Prefix (before `:`) of the error message of an acquire that waited out its `waitMs`. */
+export const LSP_SERVER_QUEUE_TIMEOUT_ERROR = "LspServerQueueTimeoutError";
+
+/**
+ * Prefix (before `:`) of the error of an `open` under a server limit whose
+ * reservation expired first: the client must acquire again, not start a server.
+ */
+export const LSP_RESERVATION_EXPIRED_ERROR = "LspReservationExpiredError";
 
 /**
  * `call("lsp", LSP_UNRESERVE_METHOD, LspAcquireResult)`: drop a reservation
@@ -92,10 +103,31 @@ export interface LspServerParams {
 	initializationOptions?: unknown;
 }
 
+/**
+ * Params of {@link LSP_ACQUIRE_METHOD}. The queue fields shape only this
+ * call; they are not part of the server identity ({@link muxServerKey}).
+ */
+export interface LspAcquireParams extends LspServerParams {
+	/**
+	 * Machine-wide cap on live servers, from the client's `maxServers` config.
+	 * Absent, zero or negative: no limit.
+	 */
+	maxServers?: number;
+	/** How long to wait for a slot when the limit is reached; the daemon defaults to 15 s. */
+	waitMs?: number;
+	/** Test-only override of how long an attached session must be idle before it may be detached (30 s). */
+	idleDetachMs?: number;
+}
+
 /** `open` params of an `lsp` unit. */
 export interface LspUnitParams extends LspServerParams {
 	/** Complete spawn environment: the client's base env merged with {@link LspServerParams.env}. */
 	spawnEnv: Record<string, string>;
+	/**
+	 * The acquire's server limit. With one, `open` starts a server only for a
+	 * live reservation, so an expired one cannot exceed the limit.
+	 */
+	maxServers?: number;
 }
 
 /** Result of {@link LSP_ACQUIRE_METHOD}. */

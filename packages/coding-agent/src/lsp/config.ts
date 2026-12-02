@@ -19,6 +19,12 @@ export interface LspConfig {
 	/** Idle timeout in milliseconds. If set, LSP clients will be shutdown after this period of inactivity. Disabled by default. */
 	idleTimeoutMs?: number;
 	/**
+	 * Machine-wide cap on shared language servers the omp daemon runs at once. A
+	 * new server past it frees one (lingering, then long-idle) or waits. Unset, zero
+	 * or negative: no limit.
+	 */
+	maxServers?: number;
+	/**
 	 * Servers whose root markers are not in the session cwd itself, e.g. a monorepo
 	 * root whose `package.json` or `go.mod` sits in a subdirectory. Each joins
 	 * `servers` the first time a file is looked up below a directory holding one of
@@ -43,6 +49,7 @@ interface RawServerConfig extends Partial<ServerConfig> {
 interface NormalizedConfig {
 	servers: Record<string, RawServerConfig>;
 	idleTimeoutMs?: number;
+	maxServers?: number;
 }
 
 /** Parse a config file as YAML (`.yaml`/`.yml`) or JSON. */
@@ -58,18 +65,18 @@ function normalizeConfig(value: unknown): NormalizedConfig | null {
 	if (!isRecord(value)) return null;
 
 	const idleTimeoutMs = typeof value.idleTimeoutMs === "number" ? value.idleTimeoutMs : undefined;
+	const maxServers = typeof value.maxServers === "number" ? value.maxServers : undefined;
 	const rawServers = value.servers;
 
 	if (isRecord(rawServers)) {
-		return { servers: rawServers as Record<string, RawServerConfig>, idleTimeoutMs };
+		return { servers: rawServers as Record<string, RawServerConfig>, idleTimeoutMs, maxServers };
 	}
 
-	const servers = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "idleTimeoutMs")) as Record<
-		string,
-		RawServerConfig
-	>;
+	const servers = Object.fromEntries(
+		Object.entries(value).filter(([key]) => key !== "idleTimeoutMs" && key !== "maxServers"),
+	) as Record<string, RawServerConfig>;
 
-	return { servers, idleTimeoutMs };
+	return { servers, idleTimeoutMs, maxServers };
 }
 
 function normalizeStringArray(value: unknown): string[] | null {
@@ -455,12 +462,16 @@ export function loadConfig(cwd: string): LspConfig {
 	}).reverse();
 
 	let idleTimeoutMs: number | undefined;
+	let maxServers: number | undefined;
 	for (const source of configSources) {
 		const parsed = source.read();
 		if (!parsed) continue;
 		mergedServers = mergeServers(mergedServers, parsed.servers);
 		if (parsed.idleTimeoutMs !== undefined) {
 			idleTimeoutMs = parsed.idleTimeoutMs;
+		}
+		if (parsed.maxServers !== undefined) {
+			maxServers = parsed.maxServers;
 		}
 	}
 
@@ -485,7 +496,7 @@ export function loadConfig(cwd: string): LspConfig {
 	}
 	selectTypescriptServer(servers, cwd);
 
-	return { servers, idleTimeoutMs, nested: { cwd, servers: nested }, unresolved };
+	return { servers, idleTimeoutMs, maxServers, nested: { cwd, servers: nested }, unresolved };
 }
 
 /**

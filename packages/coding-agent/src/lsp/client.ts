@@ -10,14 +10,17 @@ import { findRepoRoot } from "../capability/fs";
 import { getConfig } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
-import { daemonClient } from "../daemon/client";
+import { DaemonRejectedError, daemonClient } from "../daemon/client";
 import type { DaemonTunnel } from "../daemon/protocol";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
 	LSP_MODULE_VERSION,
+	LSP_RESERVATION_EXPIRED_ERROR,
+	LSP_SERVER_QUEUE_TIMEOUT_ERROR,
 	LSP_UNRESERVE_METHOD,
+	type LspAcquireParams,
 	type LspAcquireResult,
 	type LspUnitParams,
 	MUX_RESTART_METHOD,
@@ -72,6 +75,18 @@ export class LspRequestTimeoutError extends Error {
 	) {
 		super(`LSP request ${method} timed out after ${timeoutMs}ms`);
 		this.name = "LspRequestTimeoutError";
+	}
+}
+
+/**
+ * The daemon's machine-wide language-server limit was reached and no server
+ * freed within the caller's budget. Never answered with a process-local spawn,
+ * which would bypass the limit.
+ */
+export class LspServerQueueTimeoutError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "LspServerQueueTimeoutError";
 	}
 }
 
@@ -255,7 +270,9 @@ function tunnelTransport(tunnel: DaemonTunnel, release: () => void): LspTranspor
  * Attach to a daemon-shared language server: reserve a free instance of the
  * server identity, open (find-or-start) its unit, and tunnel to it. Returns
  * null (after a debug log) when the daemon is unavailable or lacks the `lsp`
- * module, so the caller falls back to a process-local spawn.
+ * module, so the caller falls back to a process-local spawn. Throws
+ * {@link LspServerQueueTimeoutError} when the configured `maxServers` limit
+ * stayed full for `waitMs`: a local spawn would bypass the limit.
  */
 async function connectSharedLspTransport(opts: {
 	command: string;
@@ -264,6 +281,8 @@ async function connectSharedLspTransport(opts: {
 	env?: Record<string, string>;
 	initializationOptions: unknown;
 	signal?: AbortSignal;
+	/** How long the daemon may queue this acquire for a free server; its default when absent. */
+	waitMs?: number;
 }): Promise<LspTransport | null> {
 	try {
 		const daemon = await daemonClient();
@@ -275,10 +294,15 @@ async function connectSharedLspTransport(opts: {
 			env: opts.env,
 			initializationOptions: opts.initializationOptions,
 			spawnEnv: workerEnvFromParent(opts.env),
+			maxServers: getConfig(opts.cwd).maxServers,
 		};
-		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
-		// reservation or lease this process can never drop. Abort is checked between steps.
-		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, params);
+		// `acquire` and `open` are not abortable: an abandoned answer would leave a reservation
+		// or lease this process can never drop. Abort is checked between steps. Under a
+		// `maxServers` limit the acquire may queue, bounded by `waitMs`.
+		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, {
+			...params,
+			waitMs: opts.waitMs,
+		} satisfies LspAcquireParams);
 		const { scope, key, token } = reservation;
 		let lease: string | undefined;
 		const release = () => {
@@ -299,6 +323,13 @@ async function connectSharedLspTransport(opts: {
 		}
 	} catch (error) {
 		if (opts.signal?.aborted) throw error;
+		if (error instanceof DaemonRejectedError && error.message.startsWith(`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}:`)) {
+			throw new LspServerQueueTimeoutError(error.message);
+		}
+		// A local spawn would exceed the server limit; the next call acquires again.
+		if (error instanceof DaemonRejectedError && error.message.startsWith(`${LSP_RESERVATION_EXPIRED_ERROR}:`)) {
+			throw error;
+		}
 		logger.debug("Shared LSP transport unavailable; falling back to local spawn", {
 			command: opts.command,
 			cwd: opts.cwd,
@@ -1641,10 +1672,27 @@ export async function getOrCreateClient(
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
-		// to a private spawn so LSP never regresses on daemon trouble.
+		// to a private spawn so LSP never regresses on daemon trouble, except a
+		// server-limit queue timeout: a private spawn would bypass the limit.
 		let proc: LspTransport | null = null;
+		// The queue wait and initialize share the caller's one init budget.
+		const connectStartedAt = Date.now();
 		if (isSharedLspEnabled() && command === baseCommand) {
-			proc = await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal });
+			try {
+				proc = await connectSharedLspTransport({
+					command,
+					args,
+					cwd,
+					env,
+					initializationOptions,
+					signal,
+					waitMs: initTimeoutMs,
+				});
+			} catch (err) {
+				// Not yet inside the try below that drops the lock: a stale rejected lock would fail every later call.
+				if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
+				throw err;
+			}
 		}
 		proc ??= ptree.spawn([command, ...args], {
 			cwd,
@@ -1723,7 +1771,7 @@ export async function getOrCreateClient(
 					workspaceFolders: currentWorkspaceFolders(client),
 				},
 				signal,
-				initTimeoutMs,
+				initTimeoutMs === undefined ? undefined : Math.max(1, initTimeoutMs - (Date.now() - connectStartedAt)),
 			)) as { capabilities?: unknown };
 
 			if (!initResult) {

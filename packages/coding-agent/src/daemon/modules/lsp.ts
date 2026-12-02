@@ -20,6 +20,8 @@ import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
 	LSP_MODULE_VERSION,
+	LSP_RESERVATION_EXPIRED_ERROR,
+	LSP_SERVER_QUEUE_TIMEOUT_ERROR,
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireResult,
 	lspInstanceKey,
@@ -51,6 +53,15 @@ const KILL_GRACE_MS = 2_000;
 const EXITED_LINK_CLOSE_MS = 2_000;
 /** How long an acquired instance key stays reserved for the attach that follows. */
 const RESERVATION_MS = 30_000;
+/**
+ * With the server limit reached, an attached session with nothing in flight
+ * that has been quiet this long may be detached to free its server.
+ */
+const IDLE_DETACH_MS = 30 * 1_000;
+/** How long a queued acquire waits for a free server when the caller sent no `waitMs`. */
+const DEFAULT_QUEUE_WAIT_MS = 15 * 1_000;
+/** While acquires wait, how often to look again for a session that went idle; nothing else signals it. */
+const QUEUE_RECHECK_MS = 1_000;
 
 const LSP_POLICY: UnitPolicy = {
 	hold: "leases",
@@ -90,6 +101,9 @@ const ServerParams = type({
 	cwd: "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
+	"maxServers?": "number",
+	"waitMs?": "number",
+	"idleDetachMs?": "number",
 });
 const UnitParams = type({
 	command: "string",
@@ -98,6 +112,7 @@ const UnitParams = type({
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
 	spawnEnv: "Record<string, string>",
+	"maxServers?": "number",
 });
 const UnreserveParams = type({ scope: { kind: "'project'", dir: "string" }, key: "string", token: "string" });
 /** Every validated params value keeps its undeclared keys: messages are forwarded and replayed as received. */
@@ -151,6 +166,16 @@ function releaseReservation(slot: string, token?: string, connectionId?: string)
 	if (connectionId !== undefined && reservation.connectionId !== connectionId) return;
 	clearTimeout(reservation.timer);
 	reservations.delete(slot);
+	// A reservation for a server not started yet held a slot of the limit.
+	pumpQueue();
+}
+
+function reserve(scope: UnitScope, key: string, slot: string, connectionId: string): LspAcquireResult {
+	const token = Bun.randomUUIDv7();
+	const timer = setTimeout(() => releaseReservation(slot, token), RESERVATION_MS);
+	timer.unref();
+	reservations.set(slot, { token, connectionId, timer });
+	return { scope, key, token };
 }
 
 class Session {
@@ -240,6 +265,7 @@ class LspServerUnit implements ModuleUnit {
 	#gone = false;
 	#stopReason?: string;
 	#stderrTail = "";
+	#availableSince = Date.now();
 	/** Frame announcing the server's exit; set once it exited. */
 	#exitFrame?: Buffer;
 	/**
@@ -283,6 +309,56 @@ class LspServerUnit implements ModuleUnit {
 		return this.#sessions.size === 0 && !this.#stopping && !this.#gone;
 	}
 
+	/** Reservation slot ({@link slotKey}) of this server. */
+	get slot(): string {
+		return this.#slot;
+	}
+
+	/** The server's working directory (the worktree it serves). */
+	get cwd(): string {
+		return this.#cwd;
+	}
+
+	/** Being stopped or already exited; its slot frees once {@link exited} settles. */
+	get stopping(): boolean {
+		return this.#stopping || this.#gone;
+	}
+
+	/** When the last session left (or the unit started); orders lingering servers for eviction. */
+	get availableSince(): number {
+		return this.#availableSince;
+	}
+
+	/**
+	 * Latest activity of the attached sessions when every one of them could be
+	 * detached (nothing in flight in either direction); undefined when none is
+	 * attached, one is busy, or the server is going away.
+	 */
+	detachableSince(): number | undefined {
+		if (this.#sessions.size === 0 || this.stopping) return undefined;
+		let latest = 0;
+		for (const session of this.#sessions) {
+			if (this.#initializeWaiters.has(session)) return undefined;
+			for (const pending of session.pendingClientRequests.values()) if (pending.relay) return undefined;
+			latest = Math.max(latest, session.lastActivity);
+		}
+		for (const pending of this.#pending.values()) {
+			if (pending.session && !pending.drop && this.#sessions.has(pending.session)) return undefined;
+		}
+		return latest;
+	}
+
+	/** Close every attached session's tunnel; returns their client session ids. */
+	detachSessions(): string[] {
+		const detached: string[] = [];
+		for (const session of [...this.#sessions]) {
+			detached.push(session.tunnel.client.session ?? session.tunnel.client.connectionId);
+			session.tunnel.close();
+			this.#closeSession(session);
+		}
+		return detached;
+	}
+
 	pids(): number[] {
 		return [this.#child.pid];
 	}
@@ -292,9 +368,9 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void {
-		releaseReservation(this.#slot, channel);
 		const session = new Session(tunnel);
 		if (this.#gone) {
+			releaseReservation(this.#slot, channel);
 			tunnel.start(
 				() => {},
 				() => {},
@@ -304,6 +380,9 @@ class LspServerUnit implements ModuleUnit {
 			return;
 		}
 		this.#sessions.add(session);
+		// After the session is added: the release pumps the server queue, which would
+		// otherwise see this server as unattached and stop it for a waiter.
+		releaseReservation(this.#slot, channel);
 		tunnel.start(
 			chunk => this.#fromSessionBytes(session, chunk),
 			() => this.#closeSession(session),
@@ -394,6 +473,8 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#fromSessionBytes(session: Session, chunk: Uint8Array): void {
+		// Any bytes count, even a partial frame: the session is mid-request, not idle.
+		session.lastActivity = Date.now();
 		try {
 			session.framer.push(chunk);
 			for (const text of session.framer.drain(header => {
@@ -628,7 +709,10 @@ class LspServerUnit implements ModuleUnit {
 		if (pending.initialize) {
 			this.#initializeInFlight = false;
 			if (message.error) {
-				for (const [session, id] of this.#initializeWaiters) session.send({ ...message, id });
+				for (const [session, id] of this.#initializeWaiters) {
+					session.lastActivity = Date.now();
+					session.send({ ...message, id });
+				}
 				this.#initializeWaiters.clear();
 				this.#stopReason ??= "initialize failed";
 				this.#killServer();
@@ -636,13 +720,18 @@ class LspServerUnit implements ModuleUnit {
 			}
 			this.#initializeResult = message.result;
 			this.#initializeCached = true;
-			for (const [session, id] of this.#initializeWaiters) session.send(rpcResult(id, message.result));
+			for (const [session, id] of this.#initializeWaiters) {
+				session.lastActivity = Date.now();
+				session.send(rpcResult(id, message.result));
+			}
 			this.#initializeWaiters.clear();
 			return;
 		}
 		const session = pending.session;
 		if (!session || session.closed || pending.drop || pending.originalId === undefined) return;
 		session.forwardedIds.delete(pending.originalId);
+		// Idleness counts from the end of a request, not its start.
+		session.lastActivity = Date.now();
 		session.send({ ...message, id: pending.originalId });
 	}
 
@@ -772,6 +861,10 @@ class LspServerUnit implements ModuleUnit {
 			});
 		}
 		void this.#watchedFiles?.refresh();
+		if (this.#sessions.size === 0) {
+			this.#availableSince = Date.now();
+			pumpQueue();
+		}
 	}
 
 	#serverExited(code: number): void {
@@ -823,6 +916,9 @@ class LspServerUnit implements ModuleUnit {
 async function acquire(context: ModuleContext, params: unknown, client: ModuleClient): Promise<LspAcquireResult> {
 	const server = ServerParams(params);
 	if (server instanceof type.errors) throw new Error(`invalid lsp acquire params: ${server.summary}`);
+	if (server.maxServers !== undefined && server.maxServers > 0) {
+		return acquireLimited(server, server.maxServers, client);
+	}
 	const scope = projectScope(await canonicalDir(server.cwd));
 	const identity = muxServerKey(server);
 	// Synchronous from here: concurrent acquires each see the previous one's reservation.
@@ -832,12 +928,251 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 		if (reservations.has(slot)) continue;
 		const unit = context.unit(scope, key);
 		if (unit && !(unit instanceof LspServerUnit && unit.available)) continue;
-		const token = Bun.randomUUIDv7();
-		const timer = setTimeout(() => releaseReservation(slot, token), RESERVATION_MS);
-		timer.unref();
-		reservations.set(slot, { token, connectionId: client.connectionId, timer });
-		return { scope, key, token };
+		return reserve(scope, key, slot, client.connectionId);
 	}
+}
+
+/** Live servers by {@link slotKey}, across all projects: added on open/restore, removed once exited. */
+const liveUnits = new Map<string, LspServerUnit>();
+
+function track(unit: LspServerUnit, cwd: string): LspServerUnit {
+	const startedAt = Date.now();
+	const [serverPid] = unit.pids();
+	liveUnits.set(unit.slot, unit);
+	void unit.exited.then(exit => {
+		if (liveUnits.get(unit.slot) === unit) liveUnits.delete(unit.slot);
+		logger.info("LSP server stopped", {
+			label: unit.label,
+			cwd,
+			serverPid,
+			reason: exit.reason ?? `exit ${exit.exitCode ?? "unknown"}`,
+			livedMs: Date.now() - startedAt,
+		});
+		pumpQueue();
+	});
+	return unit;
+}
+
+/** Servers counted against the limit: live units plus reservations for servers about to start. */
+function liveCount(): number {
+	let live = liveUnits.size;
+	for (const slot of reservations.keys()) if (!liveUnits.has(slot)) live++;
+	return live;
+}
+
+/** An acquire waiting for a server slot under the limit. */
+interface QueueWaiter {
+	/** Arrival order; the queue is first come, first served. */
+	seq: number;
+	scope: UnitScope;
+	identity: string;
+	label: string;
+	cwd: string;
+	limit: number;
+	idleDetachMs: number;
+	client: ModuleClient;
+	enqueuedAt: number;
+	/** Not granted on arrival: its outcome is logged. */
+	waited: boolean;
+	timer?: NodeJS.Timeout;
+	resolve(result: LspAcquireResult): void;
+	reject(error: Error): void;
+}
+
+const waiters: QueueWaiter[] = [];
+let nextWaiterSeq = 0;
+/** Limited acquires enter the queue in call order even though their cwd lookups race. */
+let arrivals: Promise<unknown> = Promise.resolve();
+let pumping = false;
+let pumpAgain = false;
+let recheckTimer: NodeJS.Timeout | undefined;
+
+async function acquireLimited(
+	server: typeof ServerParams.infer,
+	limit: number,
+	client: ModuleClient,
+): Promise<LspAcquireResult> {
+	const seq = nextWaiterSeq++;
+	const previous = arrivals;
+	const dir = canonicalDir(server.cwd);
+	arrivals = previous.then(() => dir);
+	await previous;
+	const scope = projectScope(await dir);
+	const identity = muxServerKey(server);
+	const { promise, resolve, reject } = Promise.withResolvers<LspAcquireResult>();
+	const waiter: QueueWaiter = {
+		seq,
+		scope,
+		identity,
+		label: serverLabel(server.command, identity),
+		cwd: server.cwd,
+		limit,
+		idleDetachMs: server.idleDetachMs ?? IDLE_DETACH_MS,
+		client,
+		enqueuedAt: Date.now(),
+		waited: false,
+		resolve,
+		reject,
+	};
+	const after = waiters.findIndex(other => other.seq > seq);
+	waiters.splice(after < 0 ? waiters.length : after, 0, waiter);
+	pumpQueue();
+	if (waiters.includes(waiter)) {
+		waiter.waited = true;
+		const waitMs = server.waitMs ?? DEFAULT_QUEUE_WAIT_MS;
+		waiter.timer = setTimeout(() => {
+			const waitedSeconds = Number(((Date.now() - waiter.enqueuedAt) / 1_000).toFixed(1));
+			settleWaiter(
+				waiter,
+				"expired",
+				new Error(
+					`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}: All ${limit} language servers are in use; waited ${waitedSeconds} s. Try again or pass a larger timeout.`,
+				),
+			);
+		}, waitMs);
+	}
+	return promise;
+}
+
+function settleWaiter(
+	waiter: QueueWaiter,
+	outcome: "granted" | "expired" | "cancelled",
+	result: LspAcquireResult | Error,
+): void {
+	const index = waiters.indexOf(waiter);
+	if (index < 0) return;
+	waiters.splice(index, 1);
+	clearTimeout(waiter.timer);
+	if (waiter.waited) {
+		logger.info("LSP server queue wait", {
+			label: waiter.label,
+			cwd: waiter.cwd,
+			session: waiter.client.session,
+			pid: waiter.client.pid,
+			connectionId: waiter.client.connectionId,
+			waitedMs: Date.now() - waiter.enqueuedAt,
+			live: liveCount(),
+			limit: waiter.limit,
+			outcome,
+		});
+	}
+	if (result instanceof Error) waiter.reject(result);
+	else waiter.resolve(result);
+}
+
+/**
+ * Grant what the queue can, in arrival order: reuse a free server of the
+ * caller's identity, start a new one under the limit, or free a slot by
+ * stopping a lingering server or detaching an idle session.
+ */
+function pumpQueue(): void {
+	if (pumping) {
+		pumpAgain = true;
+		return;
+	}
+	pumping = true;
+	try {
+		do {
+			pumpAgain = false;
+			// Each server already on its way out frees one slot for one waiter.
+			let freeing = 0;
+			for (const unit of liveUnits.values()) if (unit.stopping) freeing++;
+			for (const waiter of [...waiters]) {
+				if (!waiters.includes(waiter)) continue;
+				const granted = grantSlot(waiter);
+				if (granted) {
+					settleWaiter(waiter, "granted", granted);
+					continue;
+				}
+				if (freeing > 0) {
+					freeing--;
+					continue;
+				}
+				const freed = freeSlot(waiter);
+				if (freed) settleWaiter(waiter, "granted", freed);
+			}
+		} while (pumpAgain);
+	} finally {
+		pumping = false;
+	}
+	if (waiters.length > 0 && !recheckTimer) {
+		recheckTimer = setTimeout(() => {
+			recheckTimer = undefined;
+			pumpQueue();
+		}, QUEUE_RECHECK_MS);
+		recheckTimer.unref();
+	}
+}
+
+/** A free instance of the waiter's identity, or a new one while under the limit. */
+function grantSlot(waiter: QueueWaiter): LspAcquireResult | undefined {
+	// Any free instance, not only one below the first unused index: instance 0 may
+	// have exited while instance 1 lingers.
+	const prefix = `${scopeKey(waiter.scope)}\0`;
+	for (const [slot, unit] of liveUnits) {
+		if (!unit.available || reservations.has(slot) || !slot.startsWith(prefix)) continue;
+		const key = slot.slice(prefix.length);
+		if (isInstanceOf(key, waiter.identity)) return reserve(waiter.scope, key, slot, waiter.client.connectionId);
+	}
+	if (liveCount() >= waiter.limit) return undefined;
+	for (let index = 0; ; index++) {
+		const key = lspInstanceKey(waiter.identity, index);
+		const slot = slotKey(waiter.scope, key);
+		if (reservations.has(slot) || liveUnits.has(slot)) continue;
+		return reserve(waiter.scope, key, slot, waiter.client.connectionId);
+	}
+}
+
+/** Whether instance key `key` ({@link lspInstanceKey}) is an instance of server `identity`. */
+function isInstanceOf(key: string, identity: string): boolean {
+	return key === identity || key.startsWith(`${identity}#`);
+}
+
+/**
+ * At the limit: stop the least recently used lingering server, else detach the
+ * longest-idle attached session. A detached server of the waiter's identity is
+ * handed over (the returned reservation); any other is stopped and its exit
+ * pumps the queue again.
+ */
+function freeSlot(waiter: QueueWaiter): LspAcquireResult | undefined {
+	let lingering: LspServerUnit | undefined;
+	for (const unit of liveUnits.values()) {
+		if (!unit.available || reservations.has(unit.slot)) continue;
+		if (!lingering || unit.availableSince < lingering.availableSince) lingering = unit;
+	}
+	if (lingering) {
+		logger.info("LSP server freed for queue", {
+			label: lingering.label,
+			cwd: lingering.cwd,
+			how: "stopped-lingering",
+		});
+		void lingering.stop("stopped for a queued server");
+		return undefined;
+	}
+	const now = Date.now();
+	let idle: LspServerUnit | undefined;
+	let idleSince = Number.POSITIVE_INFINITY;
+	for (const unit of liveUnits.values()) {
+		const since = unit.detachableSince();
+		if (since === undefined || now - since < waiter.idleDetachMs || since >= idleSince) continue;
+		idle = unit;
+		idleSince = since;
+	}
+	if (!idle) return undefined;
+	const detachedSession = idle.detachSessions().join(", ");
+	logger.info("LSP server freed for queue", {
+		label: idle.label,
+		cwd: idle.cwd,
+		how: "detached-idle-session",
+		detachedSession,
+	});
+	const prefix = `${scopeKey(waiter.scope)}\0`;
+	if (idle.slot.startsWith(prefix)) {
+		const key = idle.slot.slice(prefix.length);
+		if (isInstanceOf(key, waiter.identity)) return reserve(waiter.scope, key, idle.slot, waiter.client.connectionId);
+	}
+	void idle.stop("idle session detached for a queued server");
+	return undefined;
 }
 
 function serverLabel(command: string, key: string): string {
@@ -854,18 +1189,30 @@ export const lspModule: DaemonModule = {
 	open(context, request) {
 		const params = UnitParams(request.params);
 		if (params instanceof type.errors) throw new Error(`invalid lsp unit params: ${params.summary}`);
+		const slot = slotKey(request.scope, request.key);
+		// Under a limit a server starts only for a live reservation: one that expired
+		// no longer counts toward the limit, so starting for it could exceed it.
+		if (params.maxServers !== undefined && params.maxServers > 0 && !reservations.has(slot)) {
+			throw new Error(
+				`${LSP_RESERVATION_EXPIRED_ERROR}: the reservation for ${request.key} expired before the server opened; acquire again.`,
+			);
+		}
 		const child = context.spawn({
 			application: params.command,
 			args: params.args,
 			env: params.spawnEnv,
 			cwd: params.cwd,
 		});
-		return new LspServerUnit({
-			child,
-			slot: slotKey(request.scope, request.key),
+		const label = serverLabel(params.command, request.key);
+		logger.info("LSP server started", {
+			label,
 			cwd: params.cwd,
-			label: serverLabel(params.command, request.key),
+			session: request.client.session,
+			pid: request.client.pid,
+			connectionId: request.client.connectionId,
+			serverPid: child.pid,
 		});
+		return track(new LspServerUnit({ child, slot, cwd: params.cwd, label }), params.cwd);
 	},
 	async call(context, method, params, client) {
 		if (method === LSP_ACQUIRE_METHOD) return acquire(context, params, client);
@@ -886,14 +1233,25 @@ export const lspModule: DaemonModule = {
 		const restored = state as LspUnitState;
 		const child = context.adoptChild(restored.child);
 		if (!child) return undefined;
-		return new LspServerUnit({ child, slot: restored.slot, cwd: restored.cwd, label: restored.label, restored });
+		return track(
+			new LspServerUnit({ child, slot: restored.slot, cwd: restored.cwd, label: restored.label, restored }),
+			restored.cwd,
+		);
 	},
 	disconnected(client) {
+		for (const waiter of [...waiters]) {
+			if (waiter.client.connectionId === client.connectionId) {
+				settleWaiter(waiter, "cancelled", new Error("lsp acquire cancelled: client disconnected"));
+			}
+		}
 		for (const [slot, reservation] of reservations) {
 			if (reservation.connectionId === client.connectionId) releaseReservation(slot);
 		}
 	},
 	async dispose() {
+		for (const waiter of [...waiters]) settleWaiter(waiter, "cancelled", new Error("lsp daemon module disposed"));
+		clearTimeout(recheckTimer);
+		recheckTimer = undefined;
 		for (const slot of reservations.keys()) releaseReservation(slot);
 	},
 };
