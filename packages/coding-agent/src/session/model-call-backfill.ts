@@ -3,11 +3,13 @@
  * rows that repeat large pieces are stored with references and the pieces go to
  * `model-calls.pieces` once. The rewrite streams into a scratch directory beside the log,
  * is verified to rebuild byte-identical lines, and replaces the originals only when neither
- * changed during the run.
+ * changed during the run. The final check and both renames run under the log's write lock
+ * ({@link tryLockModelCallLog}), which every journal append holds too.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent, readLines } from "@oh-my-pi/pi-utils";
+import type { FileSink } from "bun";
 import { MODEL_CALL_RECORDS_FILE } from "./model-call-journal";
 import {
 	ENCODED_ROW_MARKER,
@@ -15,10 +17,13 @@ import {
 	MODEL_CALL_PIECES_FILE,
 	modelCallPiecesPath,
 	readModelCallLog,
+	tryLockModelCallLog,
 } from "./model-call-pieces";
 
 const SCRATCH_PREFIX = ".model-calls-backfill-";
 const SCRATCH_GLOB = new Bun.Glob(`**/${SCRATCH_PREFIX}*`);
+/** Written into every scratch directory on creation; the sweep removes only directories holding it. */
+const SCRATCH_OWNER_MARKER = ".omp-backfill-owner";
 const HASH_CHARS = 32;
 const HASH_LINE_RE = /^[0-9a-f]{32} /;
 const LF = 0x0a;
@@ -46,7 +51,7 @@ export interface ModelCallBackfillResult {
 
 export interface ModelCallBackfillOptions {
 	apply: boolean;
-	/** Test seam: runs after verification, right before the originals are re-checked and replaced. */
+	/** Test seam: runs after verification, right before the write lock is taken for the final check and swap. */
 	beforeSwap?: () => Promise<void>;
 }
 
@@ -56,8 +61,9 @@ export function isModelCallBackfillScratchPath(name: string): boolean {
 }
 
 /**
- * Count, and with `apply` remove, backfill scratch directories under `roots` last modified
- * before `olderThanMs`: a killed run left them behind. Newer ones may belong to a running backfill.
+ * Count, and with `apply` remove, backfill scratch directories under `roots` that a killed
+ * run left behind: only directories holding the owner marker and last modified before
+ * `olderThanMs` (newer ones may belong to a running backfill).
  */
 export async function sweepModelCallBackfillScratch(
 	roots: string[],
@@ -80,6 +86,7 @@ export async function sweepModelCallBackfillScratch(
 			try {
 				const stat = await fs.promises.lstat(dir);
 				if (!stat.isDirectory() || stat.mtimeMs > olderThanMs) continue;
+				if (!(await Bun.file(path.join(dir, SCRATCH_OWNER_MARKER)).exists())) continue;
 				found += 1;
 				if (apply) await fs.promises.rm(dir, { recursive: true, force: true });
 			} catch (error) {
@@ -90,22 +97,23 @@ export async function sweepModelCallBackfillScratch(
 	return found;
 }
 
-async function statOrNull(file: string): Promise<fs.Stats | null> {
+async function statOrNull(file: string): Promise<fs.BigIntStats | null> {
 	try {
-		return await fs.promises.stat(file);
+		return await fs.promises.stat(file, { bigint: true });
 	} catch (error) {
 		if (isEnoent(error)) return null;
 		throw error;
 	}
 }
 
-function allocated(stat: fs.Stats | null): number {
-	return stat ? stat.blocks * 512 : 0;
+function allocated(stat: fs.BigIntStats | null): number {
+	return stat ? Number(stat.blocks) * 512 : 0;
 }
 
-function sameFile(before: fs.Stats | null, after: fs.Stats | null): boolean {
+/** Same file with the same bytes: same inode, size and nanosecond mtime (both absent counts as same). */
+function sameFile(before: fs.BigIntStats | null, after: fs.BigIntStats | null): boolean {
 	if (!before || !after) return before === after;
-	return before.size === after.size && before.mtimeMs === after.mtimeMs;
+	return before.ino === after.ino && before.size === after.size && before.mtimeNs === after.mtimeNs;
 }
 
 async function endsWithNewline(file: string, size: number): Promise<boolean> {
@@ -116,6 +124,12 @@ async function endsWithNewline(file: string, size: number): Promise<boolean> {
 			.arrayBuffer(),
 	);
 	return last[0] === LF;
+}
+
+/** Write to a buffered sink, waiting out backpressure so a failed flush surfaces here. */
+async function write(sink: FileSink, chunk: string | Uint8Array): Promise<void> {
+	const written = sink.write(chunk) as number | Promise<number>;
+	if (typeof written !== "number") await written;
 }
 
 /** Same address as the pieces writer: first 128 bits of SHA-256, hex. */
@@ -154,23 +168,32 @@ export async function backfillModelCallLog(
 	options: ModelCallBackfillOptions,
 ): Promise<ModelCallBackfillResult> {
 	const piecesFile = modelCallPiecesPath(logFile);
-	const logStat = await fs.promises.stat(logFile);
-	const logEndsWithNewline = await endsWithNewline(logFile, logStat.size);
+	const logStat = await fs.promises.stat(logFile, { bigint: true });
+	const logSize = Number(logStat.size);
+	const logEndsWithNewline = await endsWithNewline(logFile, logSize);
 	const piecesStat = await statOrNull(piecesFile);
 	const result: ModelCallBackfillResult = {
 		status: "unchanged",
-		logBytesBefore: logStat.size,
-		piecesBytesBefore: piecesStat?.size ?? 0,
-		logBytesAfter: logStat.size,
-		piecesBytesAfter: piecesStat?.size ?? 0,
+		logBytesBefore: logSize,
+		piecesBytesBefore: Number(piecesStat?.size ?? 0n),
+		logBytesAfter: logSize,
+		piecesBytesAfter: Number(piecesStat?.size ?? 0n),
 		allocatedBefore: allocated(logStat) + allocated(piecesStat),
 		allocatedAfter: allocated(logStat) + allocated(piecesStat),
 		rows: 0,
 		encodedRows: 0,
 	};
+	const keepOriginals = (status: ModelCallBackfillStatus): ModelCallBackfillResult => {
+		result.logBytesAfter = result.logBytesBefore;
+		result.piecesBytesAfter = result.piecesBytesBefore;
+		result.allocatedAfter = result.allocatedBefore;
+		result.status = status;
+		return result;
+	};
 
 	const scratchDir = await fs.promises.mkdtemp(path.join(path.dirname(logFile), SCRATCH_PREFIX));
 	try {
+		await Bun.write(path.join(scratchDir, SCRATCH_OWNER_MARKER), "");
 		const scratchLog = path.join(scratchDir, MODEL_CALL_RECORDS_FILE);
 		const scratchPieces = path.join(scratchDir, MODEL_CALL_PIECES_FILE);
 		const written = new Set<string>();
@@ -181,9 +204,10 @@ export async function backfillModelCallLog(
 			// Existing pieces stay valid; copy them line by line (repairing a torn tail) and note their hashes.
 			if (piecesStat) {
 				const decoder = new TextDecoder();
-				for await (const line of readLines(Bun.file(piecesFile).slice(0, piecesStat.size).stream())) {
-					piecesOut.write(line);
-					piecesOut.write("\n");
+				const source = Bun.file(piecesFile).slice(0, Number(piecesStat.size)).stream();
+				for await (const line of readLines(source)) {
+					await write(piecesOut, line);
+					await write(piecesOut, "\n");
 					if (line.byteLength <= HASH_CHARS + 1) continue;
 					const head = decoder.decode(line.subarray(0, HASH_CHARS + 1));
 					if (!HASH_LINE_RE.test(head)) continue;
@@ -192,38 +216,45 @@ export async function backfillModelCallLog(
 				}
 			}
 
-			// Strict decoding: a row with invalid UTF-8 is copied as raw bytes, never re-encoded.
-			const decoder = new TextDecoder("utf-8", { fatal: true });
-			for await (const line of readLines(Bun.file(logFile).slice(0, logStat.size).stream())) {
-				if (result.rows > 0) logOut.write("\n");
+			// Lossless decoding, so an encoded row re-encodes to the original bytes: fatal keeps invalid
+			// UTF-8 out, and ignoreBOM keeps a leading byte-order mark in the text instead of dropping it.
+			const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+			for await (const line of readLines(Bun.file(logFile).slice(0, logSize).stream())) {
+				if (result.rows > 0) await write(logOut, "\n");
 				result.rows += 1;
+				// A row starting with a byte-order mark is never encoded: readers drop the mark, so
+				// verification could not tell an encoded copy without it from the original.
+				if (line[0] === 0xef && line[1] === 0xbb && line[2] === 0xbf) {
+					await write(logOut, line);
+					continue;
+				}
 				let text: string;
 				try {
 					text = decoder.decode(line);
 				} catch {
-					logOut.write(line);
+					await write(logOut, line);
 					continue;
 				}
 				if (text.startsWith(ENCODED_ROW_MARKER)) {
 					result.encodedRows += 1;
-					logOut.write(line);
+					await write(logOut, line);
 					continue;
 				}
 				const { row, pieces } = encodeModelCallRow(text);
 				if (pieces.size === 0) {
-					logOut.write(line);
+					await write(logOut, line);
 					continue;
 				}
 				for (const [hash, piece] of pieces) {
 					if (written.has(hash)) continue;
 					written.add(hash);
-					piecesOut.write(`${hash} ${piece}\n`);
+					await write(piecesOut, `${hash} ${piece}\n`);
 				}
-				logOut.write(row);
+				await write(logOut, row);
 				result.encodedRows += 1;
 				newlyEncoded += 1;
 			}
-			if (logEndsWithNewline) logOut.write("\n");
+			if (logEndsWithNewline) await write(logOut, "\n");
 		} finally {
 			await Promise.all([piecesOut.end(), logOut.end()]);
 		}
@@ -232,21 +263,21 @@ export async function backfillModelCallLog(
 
 		const mismatchRow = await firstMismatch(logFile, scratchLog);
 		const [scratchLogStat, scratchPiecesStat] = await Promise.all([
-			fs.promises.stat(scratchLog),
-			fs.promises.stat(scratchPieces),
+			fs.promises.stat(scratchLog, { bigint: true }),
+			fs.promises.stat(scratchPieces, { bigint: true }),
 		]);
-		const sameTail = logEndsWithNewline === (await endsWithNewline(scratchLog, scratchLogStat.size));
+		const sameTail = logEndsWithNewline === (await endsWithNewline(scratchLog, Number(scratchLogStat.size)));
 		if (mismatchRow !== undefined || !sameTail) {
 			// Rows appended mid-run also break the lockstep comparison; report those as a change, not a mismatch.
 			const changed =
 				!sameFile(logStat, await statOrNull(logFile)) || !sameFile(piecesStat, await statOrNull(piecesFile));
-			result.status = changed ? "changed-during-run" : "mismatch";
-			if (!changed) result.mismatchRow = mismatchRow ?? Math.max(0, result.rows - 1);
-			return result;
+			if (changed) return keepOriginals("changed-during-run");
+			result.mismatchRow = mismatchRow ?? Math.max(0, result.rows - 1);
+			return keepOriginals("mismatch");
 		}
 
-		result.logBytesAfter = scratchLogStat.size;
-		result.piecesBytesAfter = scratchPiecesStat.size;
+		result.logBytesAfter = Number(scratchLogStat.size);
+		result.piecesBytesAfter = Number(scratchPiecesStat.size);
 		result.allocatedAfter = allocated(scratchLogStat) + allocated(scratchPiecesStat);
 		if (!options.apply) {
 			result.status = "would-convert";
@@ -254,17 +285,21 @@ export async function backfillModelCallLog(
 		}
 
 		await options.beforeSwap?.();
-		if (!sameFile(logStat, await statOrNull(logFile)) || !sameFile(piecesStat, await statOrNull(piecesFile))) {
-			result.logBytesAfter = result.logBytesBefore;
-			result.piecesBytesAfter = result.piecesBytesBefore;
-			result.allocatedAfter = result.allocatedBefore;
-			result.status = "changed-during-run";
-			return result;
+		// A journal append holds this lock across its piece and row writes, so neither can land
+		// between the check and the renames. Busy means a write is in flight: the log is changing.
+		const lock = tryLockModelCallLog(logFile);
+		if (!lock) return keepOriginals("changed-during-run");
+		try {
+			if (!sameFile(logStat, await statOrNull(logFile)) || !sameFile(piecesStat, await statOrNull(piecesFile))) {
+				return keepOriginals("changed-during-run");
+			}
+			// Pieces first: the new pieces file holds every old piece, so old rows stay readable in between.
+			await fs.promises.rename(scratchPieces, piecesFile);
+			await fs.promises.rename(scratchLog, logFile);
+		} finally {
+			lock.release();
 		}
-		// Pieces first: the new pieces file holds every old piece, so old rows stay readable in between.
-		await fs.promises.rename(scratchPieces, piecesFile);
-		await fs.promises.rename(scratchLog, logFile);
-		const [finalLog, finalPieces] = await Promise.all([fs.promises.stat(logFile), fs.promises.stat(piecesFile)]);
+		const [finalLog, finalPieces] = await Promise.all([statOrNull(logFile), statOrNull(piecesFile)]);
 		result.allocatedAfter = allocated(finalLog) + allocated(finalPieces);
 		result.status = "converted";
 		return result;

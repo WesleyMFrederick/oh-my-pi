@@ -2159,10 +2159,13 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 
 /**
  * Rewrite idle sessions' model-call logs into the store-once format
- * ({@link backfillModelCallLog}). A log qualifies once it and its pieces file
- * have been quiet for {@link MODEL_CALL_IDLE_MS} and no running process holds
- * the session's lease; the lease is held through the rewrite. A log whose
- * rewrite does not rebuild identical rows is left alone and reported as an error.
+ * ({@link backfillModelCallLog}): the session's own log and those of nested
+ * subagent sessions in its artifact tree. A log qualifies once it and its
+ * pieces file have been quiet for {@link MODEL_CALL_IDLE_MS}, checked before
+ * and again after taking the leases of every session in the tree (a child's
+ * lease is its own session id's); the leases are held through the rewrite. A
+ * log whose rewrite does not rebuild identical rows is left alone and
+ * reported as an error.
  */
 async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string): Promise<ModelCallsGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
@@ -2193,50 +2196,68 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 	const transcripts = await collectTranscriptFiles(sessionsRoot);
 	result.scanned = transcripts.length;
 	const cutoffMs = Date.now() - Math.max(GC_WRITE_GRACE_MS, MODEL_CALL_IDLE_MS);
+	/** True when the log and its pieces file have both been quiet since the cutoff. */
+	const isQuiet = async (log: string): Promise<boolean> => {
+		const logStat = await statIfPresent(log);
+		const piecesStat = await statIfPresent(modelCallPiecesPath(log));
+		return !!logStat && logStat.mtimeMs <= cutoffMs && (!piecesStat || piecesStat.mtimeMs <= cutoffMs);
+	};
 	for (const transcript of options.track.each("Scanning model-call logs", transcripts)) {
-		const log = modelCallRecordsPath(transcript);
-		if (!log) continue;
 		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
 		try {
-			const logStat = await statIfPresent(log);
-			if (!logStat) continue;
-			const piecesStat = await statIfPresent(modelCallPiecesPath(log));
-			if (logStat.mtimeMs > cutoffMs || (piecesStat && piecesStat.mtimeMs > cutoffMs)) {
-				result.skippedRecent += 1;
-				continue;
+			const files = await collectSessionFiles(transcript);
+			const quiet: string[] = [];
+			for (const file of files) {
+				if (path.basename(file) !== MODEL_CALL_RECORDS_FILE) continue;
+				if (await isQuiet(file)) quiet.push(file);
+				else result.skippedRecent += 1;
 			}
-			tree = await tryAcquireSessionTreeLeases(transcript, await collectSessionFiles(transcript));
+			if (quiet.length === 0) continue;
+			tree = await tryAcquireSessionTreeLeases(transcript, files);
 			if (tree === null) {
-				result.skippedLive += 1;
+				result.skippedLive += quiet.length;
 				continue;
 			}
-			const backfill = await backfillModelCallLog(log, { apply: options.apply });
-			result.logs += 1;
-			result.bytesBefore += backfill.logBytesBefore + backfill.piecesBytesBefore;
-			result.bytesAfter += backfill.logBytesAfter + backfill.piecesBytesAfter;
-			result.allocatedBefore += backfill.allocatedBefore;
-			result.allocatedAfter += backfill.allocatedAfter;
-			switch (backfill.status) {
-				case "converted":
-					result.wouldConvert += 1;
-					result.converted += 1;
-					break;
-				case "would-convert":
-					result.wouldConvert += 1;
-					break;
-				case "unchanged":
-					result.unchanged += 1;
-					break;
-				case "changed-during-run":
-					result.changedDuringRun += 1;
-					break;
-				case "mismatch":
-					result.mismatches += 1;
-					result.errors.push(`${log}: row ${backfill.mismatchRow} did not rebuild identically; left unchanged`);
-					break;
+			for (const log of quiet) {
+				try {
+					// A session may have written and released its lease while the tree was scanned.
+					if (!(await isQuiet(log))) {
+						result.skippedRecent += 1;
+						continue;
+					}
+					const backfill = await backfillModelCallLog(log, { apply: options.apply });
+					result.logs += 1;
+					result.bytesBefore += backfill.logBytesBefore + backfill.piecesBytesBefore;
+					result.bytesAfter += backfill.logBytesAfter + backfill.piecesBytesAfter;
+					result.allocatedBefore += backfill.allocatedBefore;
+					result.allocatedAfter += backfill.allocatedAfter;
+					switch (backfill.status) {
+						case "converted":
+							result.wouldConvert += 1;
+							result.converted += 1;
+							break;
+						case "would-convert":
+							result.wouldConvert += 1;
+							break;
+						case "unchanged":
+							result.unchanged += 1;
+							break;
+						case "changed-during-run":
+							result.changedDuringRun += 1;
+							break;
+						case "mismatch":
+							result.mismatches += 1;
+							result.errors.push(
+								`${log}: row ${backfill.mismatchRow} did not rebuild identically; left unchanged`,
+							);
+							break;
+					}
+				} catch (error) {
+					result.errors.push(`${log}: ${errorMessage(error)}`);
+				}
 			}
 		} catch (error) {
-			result.errors.push(`${log}: ${errorMessage(error)}`);
+			result.errors.push(`${transcript}: ${errorMessage(error)}`);
 		} finally {
 			// Held through the rewrite so no omp process resumes the session mid-swap.
 			for (const held of tree?.leases ?? []) held.release();

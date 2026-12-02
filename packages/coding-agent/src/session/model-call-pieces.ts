@@ -21,7 +21,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isEnoent, readLines } from "@oh-my-pi/pi-utils";
+import { type FileLockHandle, isEnoent, readLines, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 
 export const MODEL_CALL_PIECES_FILE = "model-calls.pieces";
 
@@ -250,45 +250,80 @@ async function knownPieces(file: string): Promise<KnownPieces> {
 	return pending;
 }
 
+const LOG_LOCK_OPTIONS = { retries: 300, retryDelayMs: 10 };
+const logWriteQueues = new Map<string, Promise<void>>();
+
+/**
+ * The log's cross-process write lock (an OS lock on `<log>.lock`), taken without waiting;
+ * null while a journal append or a backfill swap holds it.
+ */
+export function tryLockModelCallLog(logFile: string): FileLockHandle | null {
+	return tryAcquireFileLock(logFile);
+}
+
+/** Run `fn` holding the log's write lock: appends in this process queue, other processes contend. */
+async function withLogWriteLock(logFile: string, fn: () => Promise<void>): Promise<void> {
+	const key = path.resolve(logFile);
+	const previous = logWriteQueues.get(key) ?? Promise.resolve();
+	const { promise: done, resolve } = Promise.withResolvers<void>();
+	const tail = previous.then(() => done);
+	logWriteQueues.set(key, tail);
+	await previous;
+	try {
+		// The lock file lives beside the log, so its directory must exist first.
+		await fs.promises.mkdir(path.dirname(logFile), { recursive: true });
+		await withFileLock(logFile, fn, LOG_LOCK_OPTIONS);
+	} finally {
+		resolve();
+		if (logWriteQueues.get(key) === tail) logWriteQueues.delete(key);
+	}
+}
+
 /**
  * Append one serialized model-call row to `logFile`, storing its large pieces once in the
- * pieces file beside it. Pieces reach disk before the row that references them.
+ * pieces file beside it. Pieces reach disk before the row that references them. Both writes
+ * hold the log's write lock, so a backfill never swaps the files between them; a writer's
+ * piece cache reloads when the swap replaced the pieces file (new inode).
  */
 export async function appendModelCallRecord(logFile: string, text: string): Promise<void> {
 	const { row, pieces } = encodeModelCallRow(text);
-	if (pieces.size > 0) {
-		const piecesFile = modelCallPiecesPath(logFile);
-		const known = await knownPieces(piecesFile);
-		const waits: Promise<void>[] = [];
-		const fresh: string[] = [];
-		const freshHashes: string[] = [];
-		for (const [hash, piece] of pieces) {
-			const written = known.written.get(hash);
-			if (written) {
-				waits.push(written);
-			} else {
-				fresh.push(`${hash} ${piece}\n`);
-				freshHashes.push(hash);
-			}
+	await withLogWriteLock(logFile, async () => {
+		if (pieces.size > 0) await appendPieces(modelCallPiecesPath(logFile), pieces);
+		await appendLine(logFile, `${row}\n`);
+	});
+}
+
+/** Append the pieces the pieces file does not hold yet; call under the log's write lock. */
+async function appendPieces(piecesFile: string, pieces: Map<string, string>): Promise<void> {
+	const known = await knownPieces(piecesFile);
+	const waits: Promise<void>[] = [];
+	const fresh: string[] = [];
+	const freshHashes: string[] = [];
+	for (const [hash, piece] of pieces) {
+		const written = known.written.get(hash);
+		if (written) {
+			waits.push(written);
+		} else {
+			fresh.push(`${hash} ${piece}\n`);
+			freshHashes.push(hash);
 		}
-		if (fresh.length > 0) {
-			const write = (async () => {
-				await appendLine(piecesFile, fresh.join(""));
-				const stat = await statOrNull(piecesFile);
-				if (stat) {
-					known.ino = stat.ino;
-					known.size = Math.max(known.size, stat.size);
-				}
-			})();
-			for (const hash of freshHashes) known.written.set(hash, write);
-			write.catch(() => {
-				for (const hash of freshHashes) if (known.written.get(hash) === write) known.written.delete(hash);
-			});
-			waits.push(write);
-		}
-		await Promise.all(waits);
 	}
-	await appendLine(logFile, `${row}\n`);
+	if (fresh.length > 0) {
+		const write = (async () => {
+			await appendLine(piecesFile, fresh.join(""));
+			const stat = await statOrNull(piecesFile);
+			if (stat) {
+				known.ino = stat.ino;
+				known.size = Math.max(known.size, stat.size);
+			}
+		})();
+		for (const hash of freshHashes) known.written.set(hash, write);
+		write.catch(() => {
+			for (const hash of freshHashes) if (known.written.get(hash) === write) known.written.delete(hash);
+		});
+		waits.push(write);
+	}
+	await Promise.all(waits);
 }
 
 // ---------------------------------------------------------------------------

@@ -2979,15 +2979,21 @@ describe("runGcCommand model-call backfill", () => {
 		expect([recentAfter.size, recentAfter.mtimeMs]).toEqual([recentBefore.size, recentBefore.mtimeMs]);
 	});
 
-	test("--model-calls removes scratch dirs a killed run left only with --apply, keeping fresh ones", async () => {
+	test("--model-calls removes only marked scratch dirs a killed run left, only with --apply", async () => {
 		const artifacts = (await writeSession(root, "project", Bun.randomUUIDv7(), "complete")).slice(
 			0,
 			-".jsonl".length,
 		);
 		const leftover = path.join(artifacts, ".model-calls-backfill-killed");
 		const fresh = path.join(artifacts, ".model-calls-backfill-running");
-		for (const dir of [leftover, fresh]) await Bun.write(path.join(dir, "model-calls.pieces"), "x".repeat(4096));
+		// A user's own directory that happens to share the prefix: no owner marker.
+		const notes = path.join(artifacts, "local", ".model-calls-backfill-notes");
+		for (const dir of [leftover, fresh, notes]) {
+			await Bun.write(path.join(dir, "model-calls.pieces"), "x".repeat(4096));
+		}
+		for (const dir of [leftover, fresh]) await Bun.write(path.join(dir, ".omp-backfill-owner"), "");
 		await agePath(leftover);
+		await agePath(notes);
 
 		const dryRun = await runGcCommand({ flags: { agentDir: root, modelCalls: true } });
 
@@ -2999,6 +3005,28 @@ describe("runGcCommand model-call backfill", () => {
 		expect(applied.modelCalls).toMatchObject({ leftoverScratchDirs: 1, errors: [] });
 		expect(await fs.exists(leftover)).toBe(false);
 		expect(await fs.exists(fresh)).toBe(true);
+		expect(await Bun.file(path.join(notes, "model-calls.pieces")).text()).toBe("x".repeat(4096));
+	});
+
+	test("--model-calls converts a nested subagent session's log", async () => {
+		const prompt = "You are a subagent. Follow the rules. ".repeat(60);
+		const rows = [1, 2].map(turn => JSON.stringify({ version: 2, key: `c${turn}`, context: { prompt, turn } }));
+		const artifacts = (await writeSession(root, "project", Bun.randomUUIDv7(), "complete")).slice(
+			0,
+			-".jsonl".length,
+		);
+		const child = path.join(artifacts, "0-child.jsonl");
+		const header = { type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp: "2026-01-01T00:00:00.000Z" };
+		await Bun.write(child, `${JSON.stringify({ ...header, cwd: "/tmp" })}\n`);
+		const childLog = modelCallRecordsPath(child)!;
+		await Bun.write(childLog, `${rows.join("\n")}\n`);
+		await agePath(childLog);
+
+		const result = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+		expect(result.modelCalls).toMatchObject({ logs: 1, converted: 1, errors: [] });
+		expect(await Array.fromAsync(readModelCallLog(childLog))).toEqual(rows);
+		expect(await Bun.file(childLog).text()).not.toContain(prompt);
 	});
 });
 

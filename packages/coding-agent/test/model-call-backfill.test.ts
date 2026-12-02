@@ -149,4 +149,44 @@ describe("backfillModelCallLog", () => {
 		expect(await snapshot(modelCallPiecesPath(log))).toBeNull();
 		expect(await scratchDirs()).toEqual([]);
 	});
+
+	it("keeps a journal append that races the swap readable, with every piece it needs", async () => {
+		const [first, ...rest] = requestRows("warm");
+		// Warm the writer's piece cache on the pre-swap pieces file, then add old-format rows.
+		await appendModelCallRecord(log, first!);
+		await fs.appendFile(log, `${rest.join("\n")}\n`);
+		const late = JSON.stringify({ version: 2, key: "late", context: { note: "fresh piece ".repeat(80) } });
+		let pending: Promise<void> | undefined;
+
+		const result = await backfillModelCallLog(log, {
+			apply: true,
+			beforeSwap: async () => {
+				pending = appendModelCallRecord(log, late);
+			},
+		});
+		await pending;
+
+		expect(result.status).toBe("converted");
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual([first, ...rest, late]);
+		expect(
+			(await Bun.file(log).text())
+				.split("\n")
+				.filter(Boolean)
+				.every(row => row.startsWith("~")),
+		).toBe(true);
+	});
+
+	it("copies a row that starts with a byte-order mark byte for byte", async () => {
+		const [plain, ...others] = requestRows("bom");
+		const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+		await Bun.write(log, Buffer.concat([bom, Buffer.from(`${plain}\n${others.join("\n")}\n`)]));
+
+		const result = await backfillModelCallLog(log, { apply: true });
+
+		expect(result).toMatchObject({ status: "converted", rows: 3, encodedRows: 2 });
+		const stored = Buffer.from(await Bun.file(log).arrayBuffer());
+		expect(stored.subarray(0, bom.length + Buffer.byteLength(plain!) + 1)).toEqual(
+			Buffer.concat([bom, Buffer.from(`${plain}\n`)]),
+		);
+	});
 });
