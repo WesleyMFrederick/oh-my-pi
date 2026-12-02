@@ -164,3 +164,11 @@ Kept originals live on the Mac mini under `/Users/sf_daddy/w1046-kept/<run folde
 - Restore: `rsync -a` of that run folder into a fresh `/tmp` folder, then `shasum -a 256 -c ~/w1046-real/checksums-before.txt`: 12 of 12 logs OK, transcript OK, exit 0 (88 s).
 - omp reads it: restored session placed in a scratch agent folder; `omp gc --model-calls --agent-dir <scratch> --json` (dry run) → `logs 12, wouldConvert 12, mismatches 0, bytesBefore 1555149059, bytesAfter 63114835, errors []`, exit 0, 12.9 s, 0.90 GB peak; the same figures as the 2026-12-01 real run.
 - Memory pressure 1 throughout. Local free 393 → 394 GB; Mac mini free 126 → 125 GB (`df -g /`). Scratch folders deleted.
+
+### Stage 2: chunk 1 of 27 (2026-12-02 12:05–12:10Z, judge GO, nice 10, all measured)
+
+- Convert: `omp gc --model-calls --apply --only-sessions ~/w1046-full/chunks/000.txt --keep-originals ~/w1046-keep-chunk000 --json` → 121 sessions, 183 logs, `converted 183, kept 183, mismatches 0, errors []`, 3,104,857,123 → 142,054,061 bytes (4.6 %), exit 0. 32.6 s wall, 28.5 s user + 5.5 s sys, 0.97 GB peak: per GB about 10.5 s wall, 11 s CPU.
+- Send: `done: 183 files, 3104857123 bytes on macmini:/Users/sf_daddy/w1046-kept/20261202T120622Z-56508`, exit 0, 187 s (about 60 s per GB).
+- Restore: the smallest log (87,736 bytes) and the largest log of the chunk copied back from the Mac mini: both SHA-256 equal to the hashes taken before conversion.
+- omp reads it: the restored small log with its transcript in a scratch agent folder, `omp gc --model-calls --agent-dir <scratch> --json` → `logs 1, wouldConvert 1, mismatches 0, errors []`, exit 0.
+- Free disk (`df -g /`): local 394 → 397 GB; Mac mini 125 → 122 GB. Memory pressure 1 throughout.
