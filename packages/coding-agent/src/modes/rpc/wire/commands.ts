@@ -45,7 +45,26 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		result: "PromptAck",
 		completion: "prompt_result",
 	},
-	{ name: "steer", doc: "Queue a steering message.", params: { message: "string", "images?": IMAGES } },
+	{
+		name: "steer",
+		doc: "Queue a steering message; the result is present only for a conditional steer.",
+		params: {
+			message: "string",
+			"images?": IMAGES,
+			"onlyWhileAwaitingBackgroundWork?": doc(
+				"boolean",
+				"Queue only while the run is paused waiting solely on background work; otherwise refuse and queue nothing. Require ready.supportsConditionalSteer to be true before sending.",
+			),
+		},
+		result: {
+			queued: doc("boolean", "Whether omp queued the message; when false the client keeps it."),
+			"reason?": doc(
+				"'not_awaiting_background_work' | 'handled_locally' | 'cancelled'",
+				"Why a conditional steer was not queued.",
+			),
+		},
+		nullable: true,
+	},
 	{ name: "follow_up", doc: "Queue a follow-up message.", params: { message: "string", "images?": IMAGES } },
 	{
 		name: "remove_queued_message",

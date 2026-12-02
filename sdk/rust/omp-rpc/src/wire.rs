@@ -4177,6 +4177,9 @@ pub struct ReadyEvent {
 	/// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	#[serde(rename = "supportsBashExcludeFromContext", default, skip_serializing_if = "Option::is_none")]
 	pub supports_bash_exclude_from_context: Option<bool>,
+	/// `steer` honors `onlyWhileAwaitingBackgroundWork`; require exactly true before sending it (older runtimes ignore the field and steer unconditionally).
+	#[serde(rename = "supportsConditionalSteer", default, skip_serializing_if = "Option::is_none")]
+	pub supports_conditional_steer: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5288,6 +5291,18 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Queue only while the run is paused waiting solely on background work; otherwise refuse and queue nothing. Require ready.supportsConditionalSteer to be true before sending.
+	#[serde(rename = "onlyWhileAwaitingBackgroundWork", default, skip_serializing_if = "Option::is_none")]
+	pub only_while_awaiting_background_work: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SteerResult {
+	/// Whether omp queued the message; when false the client keeps it.
+	pub queued: bool,
+	/// Why a conditional steer was not queued.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<SteerResultReason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6126,6 +6141,27 @@ impl HostUriResultContentType {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SteerResultReason {
+	#[serde(rename = "not_awaiting_background_work")]
+	NotAwaitingBackgroundWork,
+	#[serde(rename = "handled_locally")]
+	HandledLocally,
+	#[serde(rename = "cancelled")]
+	Cancelled,
+}
+
+impl SteerResultReason {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::NotAwaitingBackgroundWork => "not_awaiting_background_work",
+			Self::HandledLocally => "handled_locally",
+			Self::Cancelled => "cancelled",
+		}
+	}
+}
+
 fn default_queued_messages_state_live_steered() -> i64 {
 	serde_json::from_str("0").expect("valid wire default")
 }
@@ -6267,23 +6303,28 @@ impl Command for PromptCommand {
 	}
 }
 
-/// Queue a steering message.
+/// Queue a steering message; the result is present only for a conditional steer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SteerCommand {
 	pub message: String,
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Queue only while the run is paused waiting solely on background work; otherwise refuse and queue nothing. Require ready.supportsConditionalSteer to be true before sending.
+	#[serde(rename = "onlyWhileAwaitingBackgroundWork", default, skip_serializing_if = "Option::is_none")]
+	pub only_while_awaiting_background_work: Option<bool>,
 }
 
 impl Command for SteerCommand {
 	const NAME: &'static str = "steer";
 	const TIMEOUT_MS: Option<u64> = None;
-	type Output = ();
+	type Output = Option<SteerResult>;
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
-		let _ = data;
-		Ok(())
+		match data {
+			None | Some(Value::Null) => Ok(None),
+			Some(value) => serde_json::from_value::<SteerResult>(value).map(Some),
+		}
 	}
 }
 

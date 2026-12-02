@@ -9,6 +9,7 @@
 - Added the shared `completion-notification` custom session entry: awaited stop hooks can replace final completion with one matching attention request, honoring `ask.notify` and ignoring malformed or stale turn metadata.
 - Added a `judge` frontmatter field for judged (`question`) TTSR rules: it pins the rule to one model selector (e.g. `typesafe/jev-latest`) instead of the `judge` model role, so rules tuned for different judges run side by side. Rules sharing a judge still share one request per output, and a failing judge drops only its own rules' verdicts.
 - Added `whileSkill` / `untilSkill` frontmatter for judged TTSR rules: the rule's question is asked only while the most recently loaded listed skill is a `whileSkill` one (loads are `/skill:<name>` or reading `skill://<name>`), e.g. a requirements-drift check that runs only during `ce-brainstorm`.
+- Added RPC conditional steer: `steer` with `onlyWhileAwaitingBackgroundWork: true` queues the message only while the run is paused waiting solely on background work and otherwise refuses with `data.queued: false`, so clients such as Paseo can deliver queued messages without racing a finished job's own wake; runtimes advertise it with `ready.supportsConditionalSteer`.
 
 ### Changed
 

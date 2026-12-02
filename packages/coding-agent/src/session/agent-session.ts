@@ -3927,6 +3927,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The open run is paused waiting solely on background work (the `agent_pause
+	 * { awaiting: true }` state): no loop, prompt, post-prompt work, abort or admitted
+	 * submission in flight, and no job result or peer message already queued to wake it.
+	 * A steer with `onlyWhileAwaitingBackgroundWork` queues only while this holds.
+	 */
+	get isAwaitingBackgroundWork(): boolean {
+		return this.#awaitingOnlyBackgroundWork();
+	}
+
+	/** Mirrors the quiet conditions of {@link #checkRun} for a run it paused awaiting wake sources. */
+	#awaitingOnlyBackgroundWork(): boolean {
+		if (!this.#runActive || this.#isDisposed || this.#abortInProgress) return false;
+		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return false;
+		if (this.#admittedSubmissionCount > 0 || this.#settleCallbackFlushes > 0) return false;
+		if (this.#unsubscribeAgent === undefined || this.#loopEnd?.paused !== true) return false;
+		const sources = this.#wakeSources();
+		return sources !== undefined && !sources.queued;
+	}
+
+	/**
 	 * Wait until no run is active: the open run ended (or a transition abandoned it)
 	 * and no follow-up started another. Resolves at once when none is, and on dispose.
 	 */
@@ -10438,8 +10458,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
+	 *
+	 * @returns `true` when the message was queued; `false` only with
+	 *   `onlyWhileAwaitingBackgroundWork` when the run was not paused waiting solely on
+	 *   background work at the moment of enqueue (nothing is queued then).
 	 */
-	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<boolean> {
+		const conditional = options?.onlyWhileAwaitingBackgroundWork === true;
+		// Refuse before any side effect; `#queueUserMessage` re-checks after its awaits.
+		if (conditional && !this.#awaitingOnlyBackgroundWork()) return false;
 		if (text.startsWith("/")) {
 			this.#throwIfExtensionCommand(text);
 		}
@@ -10452,12 +10479,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
-		await this.#queueUserMessage(queued.text, images, "steer", {
+		return await this.#queueUserMessage(queued.text, images, "steer", {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			prependMessages: queued.prependMessages,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
+			requireAwaitingBackgroundWork: conditional,
 		});
 	}
 
@@ -10724,6 +10752,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 */
 			skipIdleDrain?: boolean;
 			/**
+			 * Conditional `steer()` (`onlyWhileAwaitingBackgroundWork`): after every await,
+			 * re-check synchronously that the run is still paused waiting solely on
+			 * background work; otherwise queue nothing and return `false`. Advisor
+			 * auto-resume is re-enabled only once the message is admitted.
+			 */
+			requireAwaitingBackgroundWork?: boolean;
+			/**
 			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
 			 * history rewrite) bumps it; if that lands while images are being prepared, the
 			 * message is not queued, matching prompt()'s idle drop.
@@ -10748,7 +10783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// user-driven (folds into context via #resumeStrandedIrcAsides's post-interrupt
 		// branch) until the next deliberate steer/follow-up/prompt, matching the
 		// sendCustomMessage aside path (queueAside), which never touches this flag.
-		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
+		if (mode !== "aside" && !options?.requireAwaitingBackgroundWork) this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization and the
 		// vision description already done — reuse them instead of paying a second
 		// vision-model request for the same attachment.
@@ -10783,6 +10818,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(this.#abortInProgress || !this.isStreaming || this.#clientPromptInFlightCount === 0)
 		) {
 			return false;
+		}
+		// Conditional steer: a job result queued or its wake loop started during the awaits
+		// above, so the model is already resuming; refuse before anything lands on the queue.
+		if (options?.requireAwaitingBackgroundWork) {
+			if (!this.#awaitingOnlyBackgroundWork()) return false;
+			this.#advisors.autoResumeSuppressed = false;
 		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;

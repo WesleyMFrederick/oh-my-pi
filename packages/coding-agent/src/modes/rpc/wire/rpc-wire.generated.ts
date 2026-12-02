@@ -1083,6 +1083,8 @@ export interface ReadyEvent {
 	maxReassembledFrameBytes?: number;
 	/** `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `steer` honors `onlyWhileAwaitingBackgroundWork`; require exactly true before sending it (older runtimes ignore the field and steer unconditionally). */
+	supportsConditionalSteer?: boolean;
 }
 
 export type PromptStatus = "completed" | "aborted" | "error";
@@ -1583,6 +1585,15 @@ export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Queue only while the run is paused waiting solely on background work; otherwise refuse and queue nothing. Require ready.supportsConditionalSteer to be true before sending. */
+	onlyWhileAwaitingBackgroundWork?: boolean;
+}
+
+export interface SteerResult {
+	/** Whether omp queued the message; when false the client keeps it. */
+	queued: boolean;
+	/** Why a conditional steer was not queued. */
+	reason?: "not_awaiting_background_work" | "handled_locally" | "cancelled";
 }
 
 export interface FollowUpParams {
@@ -1944,7 +1955,7 @@ export interface GetBtwHistoryResult {
 export interface RpcWireCommands {
 	negotiate_protocol: { params: NegotiateProtocolParams; result: NegotiateProtocolResult };
 	prompt: { params: PromptParams; result: PromptAck };
-	steer: { params: SteerParams; result: undefined };
+	steer: { params: SteerParams; result: SteerResult | null };
 	follow_up: { params: FollowUpParams; result: undefined };
 	remove_queued_message: { params: RemoveQueuedMessageParams; result: RemoveQueuedMessageResult };
 	promote_queued_message: { params: PromoteQueuedMessageParams; result: PromoteQueuedMessageResult };

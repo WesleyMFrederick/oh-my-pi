@@ -47,7 +47,8 @@ The initial ready frame uses protocol v1 and advertises the opt-in lossless tran
 	"supportedProtocolVersions": [1, 2],
 	"maxFrameBytes": 1048576,
 	"maxReassembledFrameBytes": 67108864,
-	"supportsBashExcludeFromContext": true
+	"supportsBashExcludeFromContext": true,
+	"supportsConditionalSteer": true
 }
 ```
 
@@ -129,7 +130,7 @@ Important edge behavior from runtime:
 ### Prompting
 
 - `{ id?, type: "prompt", message: string, images?: ImageContent[], streamingBehavior?: "steer" | "followUp" }`
-- `{ id?, type: "steer", message: string, images?: ImageContent[] }`
+- `{ id?, type: "steer", message: string, images?: ImageContent[], onlyWhileAwaitingBackgroundWork?: boolean }`
 - `{ id?, type: "follow_up", message: string, images?: ImageContent[] }`
 - `{ id?, type: "remove_queued_message", message: string, queue: "steering" | "followUp" }`
 - `{ id?, type: "promote_queued_message", message: string }`
@@ -138,6 +139,34 @@ Important edge behavior from runtime:
 - `{ id?, type: "abort_and_restore_queue" }`
 - `{ id?, type: "new_session", parentSession?: string }`
 - `{ id?, type: "open_session", sessionDir: string, provider?: string, modelId?: string }`
+
+`onlyWhileAwaitingBackgroundWork: true` makes `steer` conditional: omp queues the
+message only if, at the moment it would be enqueued, the run is paused waiting
+solely on background work, the state announced by `agent_pause` with
+`awaiting: true`. That means a run is open, no model loop, prompt, post-prompt
+work, abort, or admitted submission is in flight, and at least one owned
+background job or child agent can still wake the run while no job result or
+peer message is already queued to wake it. omp checks this before `input`
+extensions run and again after image preparation, right before enqueueing. When
+the check fails omp queues nothing and has no other effect, so the client keeps
+the message (for example, for the next turn) without risking a duplicate or
+out-of-order delivery.
+
+A conditional steer's success response carries `data`:
+
+- `{ queued: true }`: the message is on the steering queue and resumes the run.
+- `{ queued: false, reason: "not_awaiting_background_work" }`: the run was not
+  paused waiting solely on background work (idle, streaming, or already resuming).
+- `{ queued: false, reason: "handled_locally" }`: an `input` extension handled it,
+  or the message was empty.
+- `{ queued: false, reason: "cancelled" }`: the command was superseded (session
+  switch, shutdown) before it was queued.
+
+Without the field (or with any value other than `true`), `steer` behaves as
+before and its response has no `data`. Older runtimes ignore unknown fields and
+steer unconditionally, so send the field only when the `ready` frame has
+`supportsConditionalSteer: true`. `RpcClient.steer()` enforces this; with the
+Python, Go and Rust SDKs, check `client.ready` / `Ready()` / `ready()`.
 
 ### Protocol
 

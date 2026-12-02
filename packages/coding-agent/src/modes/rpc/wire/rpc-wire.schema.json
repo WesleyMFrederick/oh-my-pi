@@ -33,10 +33,10 @@
 			},
 			{
 				"name": "steer",
-				"doc": "Queue a steering message.",
+				"doc": "Queue a steering message; the result is present only for a conditional steer.",
 				"params": "SteerParams",
-				"result": null,
-				"nullable": false,
+				"result": "SteerResult",
+				"nullable": true,
 				"unwrap": null,
 				"timeoutMs": null,
 				"completion": null,
@@ -4589,6 +4589,10 @@
 				"supportsBashExcludeFromContext": {
 					"type": "boolean",
 					"description": "`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."
+				},
+				"supportsConditionalSteer": {
+					"type": "boolean",
+					"description": "`steer` honors `onlyWhileAwaitingBackgroundWork`; require exactly true before sending it (older runtimes ignore the field and steer unconditionally)."
 				}
 			},
 			"required": [
@@ -6233,10 +6237,35 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the message."
+				},
+				"onlyWhileAwaitingBackgroundWork": {
+					"type": "boolean",
+					"description": "Queue only while the run is paused waiting solely on background work; otherwise refuse and queue nothing. Require ready.supportsConditionalSteer to be true before sending."
 				}
 			},
 			"required": [
 				"message"
+			]
+		},
+		"SteerResult": {
+			"type": "object",
+			"properties": {
+				"queued": {
+					"type": "boolean",
+					"description": "Whether omp queued the message; when false the client keeps it."
+				},
+				"reason": {
+					"enum": [
+						"not_awaiting_background_work",
+						"handled_locally",
+						"cancelled"
+					],
+					"type": "string",
+					"description": "Why a conditional steer was not queued."
+				}
+			},
+			"required": [
+				"queued"
 			]
 		},
 		"FollowUpParams": {

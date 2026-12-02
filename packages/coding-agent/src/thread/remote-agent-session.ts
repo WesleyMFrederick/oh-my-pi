@@ -821,7 +821,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("prompt", text, options);
 	}
 
-	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<boolean> {
 		return this.#command("steer", text, images, options);
 	}
 

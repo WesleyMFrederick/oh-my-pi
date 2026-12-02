@@ -19,6 +19,10 @@ export const frameDefs = {
 				"boolean",
 				"`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.",
 			),
+			"supportsConditionalSteer?": doc(
+				"boolean",
+				"`steer` honors `onlyWhileAwaitingBackgroundWork`; require exactly true before sending it (older runtimes ignore the field and steer unconditionally).",
+			),
 		},
 		"First frame after startup; transport fields are absent on servers without protocol v2.",
 	),
