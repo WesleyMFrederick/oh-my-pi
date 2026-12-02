@@ -1722,9 +1722,9 @@ class NegotiateProtocolResult:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class SteerResult:
     queued: bool
-    """Whether omp queued the message; when false the client keeps it."""
+    """Whether omp queued the message. When false, see reason: handled_locally means delivered; the others mean the client keeps it."""
     reason: Literal["not_awaiting_background_work", "handled_locally", "cancelled"] | None = None
-    """Why a conditional steer was not queued."""
+    """Why a conditional steer was not queued. 'handled_locally': an input extension consumed the message (or it was empty); treat it as delivered and do not resend. 'not_awaiting_background_work' and 'cancelled': nothing was queued; the client keeps the message."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)

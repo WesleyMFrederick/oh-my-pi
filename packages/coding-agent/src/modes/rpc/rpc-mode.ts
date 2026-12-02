@@ -1934,9 +1934,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!text.trim() && !images?.length) return "local";
 			if (command.type === "steer") {
 				if (conditionalSteer) {
-					return (await session.steer(text, images, { onlyWhileAwaitingBackgroundWork: true }))
-						? "admitted"
-						: "refused";
+					// `isCurrent` is re-checked at admission, after image preparation: a session
+					// switch meanwhile must not queue this steer into the replacement session.
+					if (
+						await session.steer(text, images, { onlyWhileAwaitingBackgroundWork: true, isStillValid: isCurrent })
+					) {
+						return "admitted";
+					}
+					return isCurrent() ? "refused" : "cancelled";
 				}
 				await session.steer(text, images);
 				return "admitted";

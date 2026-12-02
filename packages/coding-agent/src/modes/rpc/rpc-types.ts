@@ -362,7 +362,11 @@ export interface RpcNavigateTreeResult {
 	editorText?: string;
 }
 
-/** Conditional `steer` result (`onlyWhileAwaitingBackgroundWork: true`); `queued: false` means the client keeps the message. */
+/**
+ * Conditional `steer` result (`onlyWhileAwaitingBackgroundWork: true`). `handled_locally`: an input
+ * extension consumed the message (or it was empty); treat it as delivered and do not resend.
+ * `not_awaiting_background_work` and `cancelled`: nothing was queued; the client keeps the message.
+ */
 export type RpcConditionalSteerResult =
 	| { queued: true }
 	| { queued: false; reason: "not_awaiting_background_work" | "handled_locally" | "cancelled" };

@@ -554,6 +554,12 @@ export interface SteerOptions {
 	 * enqueue. Otherwise `steer()` resolves `false` and queues nothing.
 	 */
 	onlyWhileAwaitingBackgroundWork?: boolean;
+	/**
+	 * Re-checked synchronously at the moment of enqueue, after image preparation: when it
+	 * returns `false` (e.g. the caller's session was replaced meanwhile), `steer()` resolves
+	 * `false` and queues nothing.
+	 */
+	isStillValid?: () => boolean;
 }
 
 /** Options for AgentSession.sendUserMessage(). */

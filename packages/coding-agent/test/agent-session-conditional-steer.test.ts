@@ -7,6 +7,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ASYNC_INLINE_RESULT_MAX_CHARS } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
@@ -75,16 +76,16 @@ describe("AgentSession conditional steer (onlyWhileAwaitingBackgroundWork)", () 
 		};
 	}
 
-	/** Register a job owned by this session that stays running until resolved. */
-	function registerGatedJob(): { resolve: () => void } {
+	/** Register a job owned by this session that stays running until resolved (with `output`). */
+	function registerGatedJob(): { resolve: (output?: string) => void } {
 		const gate = Promise.withResolvers<string>();
 		gates.push(gate);
 		manager.register("bash", "gated background job", async () => await gate.promise, { ownerId: "Main" });
-		return { resolve: () => gate.resolve("background job finished") };
+		return { resolve: (output = "background job finished") => gate.resolve(output) };
 	}
 
 	/** Pause the run awaiting a running owned job (`agent_pause { awaiting: true }`). */
-	async function pauseAwaitingJob(): Promise<{ resolve: () => void }> {
+	async function pauseAwaitingJob(): Promise<{ resolve: (output?: string) => void }> {
 		const job = registerGatedJob();
 		const msg = textOnlyAssistantMessage();
 		session.agent.emitExternalEvent({ type: "message_end", message: msg });
@@ -203,6 +204,40 @@ describe("AgentSession conditional steer (onlyWhileAwaitingBackgroundWork)", () 
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(1);
 		expect(modelSaw("late conditional")).toBe(false);
+	});
+
+	it("refuses while the finished job's result is still being delivered by the job manager", async () => {
+		// Seam: a result over the inline limit is spilled to an artifact before the session
+		// queues it, so holding `allocateArtifactPath` freezes the delivery inside the job
+		// manager: the job is done, but its result has not reached the session's queue yet.
+		const allocationStarted = Promise.withResolvers<void>();
+		const allocationRelease = Promise.withResolvers<void>();
+		vi.spyOn(session.sessionManager, "allocateArtifactPath").mockImplementation(async () => {
+			allocationStarted.resolve();
+			await allocationRelease.promise;
+			return {};
+		});
+		const job = await pauseAwaitingJob();
+		expect(session.isAwaitingBackgroundWork).toBe(true);
+
+		job.resolve("x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS + 1));
+		await withTimeout(allocationStarted.promise, 5_000, "The job result never started delivering");
+		expect(session.isAwaitingBackgroundWork).toBe(false);
+		const steeringPushes = spyOnSteeringPush("in-flight conditional");
+
+		const queued = await session.steer("in-flight conditional", undefined, CONDITIONAL);
+
+		expect(queued).toBe(false);
+		expect(queuedSteering("in-flight conditional")).toEqual([]);
+		expect(steeringPushes()).toEqual([]);
+		expect(queueUpdatesMentioning("in-flight conditional")).toEqual([]);
+		// Only the delivered result wakes the run, and that loop never carries the refused message.
+		allocationRelease.resolve();
+		await withTimeout(modelStarted.promise, 5_000, "The job's wake loop never called the model");
+		modelRelease.resolve();
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		expect(modelSaw("in-flight conditional")).toBe(false);
 	});
 
 	it("refuses while the finished job's wake loop is already running", async () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 /**
  * RPC conditional steer: `{ type: "steer", onlyWhileAwaitingBackgroundWork: true }`.
@@ -11,12 +11,16 @@ import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
  * The runtime is a real AgentSession in `runRpcMode` in a child process (stdout is the
  * protocol channel); only the model is scripted. With PAUSE_AWAITING_JOB=1 it starts
  * paused awaiting a held background job owned by the session, the
- * `agent_pause { awaiting: true }` state; otherwise it starts idle.
+ * `agent_pause { awaiting: true }` state; otherwise it starts idle. Each pause writes
+ * `PAUSED` to stderr, and SIGUSR1 pauses the current session again. With
+ * HOLD_IMAGE_NORMALIZATION=1 image normalization writes `NORMALIZATION_HELD` to stderr
+ * and waits for SIGUSR2.
  */
 const resolve = (specifier: string) => JSON.stringify(Bun.resolveSync(specifier, import.meta.dir));
 
 const RUNTIME = `
 import * as path from "node:path";
+import { spyOn } from "bun:test";
 import { Agent } from ${resolve("@oh-my-pi/pi-agent-core")};
 import { createMockModel } from ${resolve("@oh-my-pi/pi-ai/providers/mock")};
 import { getBundledModel } from ${resolve("@oh-my-pi/pi-catalog/models")};
@@ -27,6 +31,7 @@ import { runRpcMode } from ${resolve("@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mo
 import { AgentSession } from ${resolve("@oh-my-pi/pi-coding-agent/session/agent-session")};
 import { AuthStorage } from ${resolve("@oh-my-pi/pi-coding-agent/session/auth-storage")};
 import { SessionManager } from ${resolve("@oh-my-pi/pi-coding-agent/session/session-manager")};
+import * as imageLoading from ${resolve("@oh-my-pi/pi-coding-agent/utils/image-loading")};
 
 globalThis.fetch = async () => { throw new Error("Offline conditional-steer fixture refuses network"); };
 const authStorage = await AuthStorage.create(path.join(process.cwd(), "auth.db"));
@@ -47,7 +52,7 @@ const session = new AgentSession({
 	agentId: "Main",
 	asyncJobManager: manager,
 });
-if (Bun.env.PAUSE_AWAITING_JOB === "1") {
+async function pauseAwaitingJob() {
 	manager.register(
 		"bash",
 		"held background job",
@@ -71,7 +76,20 @@ if (Bun.env.PAUSE_AWAITING_JOB === "1") {
 	session.agent.emitExternalEvent({ type: "message_end", message });
 	session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
 	await session.waitForIdle();
-	if (!session.isRunActive) throw new Error("fixture failed to pause awaiting the background job");
+	if (!session.isAwaitingBackgroundWork) throw new Error("fixture failed to pause awaiting the background job");
+	process.stderr.write("PAUSED\\n");
+}
+if (Bun.env.PAUSE_AWAITING_JOB === "1") await pauseAwaitingJob();
+process.on("SIGUSR1", () => void pauseAwaitingJob());
+if (Bun.env.HOLD_IMAGE_NORMALIZATION === "1") {
+	const release = Promise.withResolvers();
+	process.on("SIGUSR2", () => release.resolve());
+	const normalize = imageLoading.normalizeModelContextImages;
+	spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (...args) => {
+		process.stderr.write("NORMALIZATION_HELD\\n");
+		await release.promise;
+		return normalize(...args);
+	});
 }
 await runRpcMode(session);
 `;
@@ -82,6 +100,9 @@ interface Runtime {
 	send(command: Frame): Promise<void>;
 	waitFor(predicate: (frame: Frame) => boolean, label: string): Promise<Frame>;
 	response(id: string): Promise<Frame>;
+	/** Resolves once the child has written `marker` as a stderr line `count` times. */
+	stderrMarker(marker: string, count?: number): Promise<void>;
+	signal(signal: "SIGUSR1" | "SIGUSR2"): void;
 }
 
 describe("RPC conditional steer", () => {
@@ -91,7 +112,7 @@ describe("RPC conditional steer", () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
 
-	async function startRuntime(pauseAwaitingJob: boolean): Promise<Runtime> {
+	async function startRuntime(pauseAwaitingJob: boolean, holdImageNormalization = false): Promise<Runtime> {
 		const temp = await TempDir.create("@rpc-conditional-steer-");
 		cleanups.push(async () => {
 			try {
@@ -112,16 +133,23 @@ describe("RPC conditional steer", () => {
 				CI: "true",
 				PI_NO_TITLE: "1",
 				PAUSE_AWAITING_JOB: pauseAwaitingJob ? "1" : "0",
+				HOLD_IMAGE_NORMALIZATION: holdImageNormalization ? "1" : "0",
 			},
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
 			timeout: 30_000,
 		});
-		let stderrText = "";
-		void new Response(child.stderr).text().then(text => {
-			stderrText = text;
-		});
+		const stderrLines: string[] = [];
+		let stderrChanged = Promise.withResolvers<void>();
+		void (async () => {
+			for await (const line of readLines(child.stderr)) {
+				stderrLines.push(new TextDecoder().decode(line).trimEnd());
+				stderrChanged.resolve();
+				stderrChanged = Promise.withResolvers<void>();
+			}
+		})();
+		const stderrText = () => stderrLines.join("\n");
 		cleanups.push(async () => {
 			child.kill();
 			await child.exited;
@@ -146,7 +174,7 @@ describe("RPC conditional steer", () => {
 			if (seen) return Promise.resolve(seen);
 			const { promise, resolve } = Promise.withResolvers<Frame>();
 			waiters.push({ predicate, resolve });
-			return withTimeout(promise, 20_000, `Timed out waiting for ${label}. Stderr: ${stderrText}`);
+			return withTimeout(promise, 20_000, `Timed out waiting for ${label}. Stderr: ${stderrText()}`);
 		};
 		return {
 			async send(command) {
@@ -155,6 +183,18 @@ describe("RPC conditional steer", () => {
 			},
 			waitFor,
 			response: id => waitFor(frame => frame.type === "response" && frame.id === id, `response ${id}`),
+			async stderrMarker(marker, count = 1) {
+				while (stderrLines.filter(line => line === marker).length < count) {
+					await withTimeout(
+						stderrChanged.promise,
+						20_000,
+						`Timed out waiting for ${marker}. Stderr: ${stderrText()}`,
+					);
+				}
+			},
+			signal(signal) {
+				child.kill(signal);
+			},
 		};
 	}
 
@@ -201,6 +241,45 @@ describe("RPC conditional steer", () => {
 		const messages = await runtime.response("messages");
 		expect(JSON.stringify(messages.data)).toContain("probe turn");
 		expect(JSON.stringify(messages.data)).not.toContain("refused steer");
+	}, 30_000);
+
+	it("cancels a conditional steer whose session is replaced during image preparation", async () => {
+		// Regression: the request's validity was checked only before image preparation, so a
+		// new_session landing meanwhile let the old steer queue into the replacement session
+		// once that one paused awaiting its own background job.
+		const runtime = await startRuntime(true, true);
+		await runtime.waitFor(frame => frame.type === "ready", "ready frame");
+		await runtime.stderrMarker("PAUSED");
+
+		await runtime.send({
+			id: "old-steer",
+			type: "steer",
+			message: "steer for the old session",
+			images: [
+				{
+					type: "image",
+					mimeType: "image/png",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+				},
+			],
+			onlyWhileAwaitingBackgroundWork: true,
+		});
+		await runtime.stderrMarker("NORMALIZATION_HELD");
+		await runtime.send({ id: "switch", type: "new_session" });
+		expect(await runtime.response("switch")).toMatchObject({ success: true });
+		runtime.signal("SIGUSR1");
+		await runtime.stderrMarker("PAUSED", 2);
+		runtime.signal("SIGUSR2");
+
+		expect(await runtime.response("old-steer")).toMatchObject({
+			type: "response",
+			command: "steer",
+			success: true,
+			data: { queued: false, reason: "cancelled" },
+		});
+		await runtime.send({ id: "state", type: "get_state" });
+		const state = await runtime.response("state");
+		expect(state.data).toMatchObject({ queuedMessages: { steering: [], followUp: [] } });
 	}, 30_000);
 
 	it("keeps the unconditional steer response without data", async () => {

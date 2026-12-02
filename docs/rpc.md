@@ -142,25 +142,28 @@ Important edge behavior from runtime:
 
 `onlyWhileAwaitingBackgroundWork: true` makes `steer` conditional: omp queues the
 message only if, at the moment it would be enqueued, the run is paused waiting
-solely on background work, the state announced by `agent_pause` with
-`awaiting: true`. That means a run is open, no model loop, prompt, post-prompt
-work, abort, or admitted submission is in flight, and at least one owned
-background job or child agent can still wake the run while no job result or
-peer message is already queued to wake it. omp checks this before `input`
-extensions run and again after image preparation, right before enqueueing. When
-the check fails omp queues nothing and has no other effect, so the client keeps
-the message (for example, for the next turn) without risking a duplicate or
-out-of-order delivery.
+solely on background work, the state RPC clients see as an `agent_end` event with
+`isTerminal: false` and `awaitingAsyncWork: true`. That means a run is open, no
+model loop, prompt, post-prompt work, abort, or admitted submission is in flight,
+and at least one owned background job or child agent can still wake the run while
+no job result (including one omp is still formatting or delivering) or peer
+message is already queued to wake it. omp checks this before `input` extensions
+run and again after image preparation, right before enqueueing. When the check
+fails omp queues nothing and has no other effect, so the client keeps the message
+(for example, for the next turn) without risking a duplicate or out-of-order
+delivery.
 
 A conditional steer's success response carries `data`:
 
 - `{ queued: true }`: the message is on the steering queue and resumes the run.
-- `{ queued: false, reason: "not_awaiting_background_work" }`: the run was not
-  paused waiting solely on background work (idle, streaming, or already resuming).
-- `{ queued: false, reason: "handled_locally" }`: an `input` extension handled it,
-  or the message was empty.
-- `{ queued: false, reason: "cancelled" }`: the command was superseded (session
-  switch, shutdown) before it was queued.
+- `{ queued: false, reason: "not_awaiting_background_work" }`: nothing was queued;
+  the run was not paused waiting solely on background work (idle, streaming, or
+  already resuming). Keep the message.
+- `{ queued: false, reason: "cancelled" }`: nothing was queued; the command was
+  superseded (session switch, shutdown), including during image preparation. Keep
+  the message.
+- `{ queued: false, reason: "handled_locally" }`: an `input` extension consumed the
+  message (or it was empty). Treat it as delivered; do not resend it.
 
 Without the field (or with any value other than `true`), `steer` behaves as
 before and its response has no `data`. Older runtimes ignore unknown fields and

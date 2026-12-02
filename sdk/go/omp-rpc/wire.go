@@ -7330,9 +7330,9 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 }
 
 type SteerResult struct {
-	// Whether omp queued the message; when false the client keeps it.
+	// Whether omp queued the message. When false, see reason: handled_locally means delivered; the others mean the client keeps it.
 	Queued bool `json:"queued"`
-	// Why a conditional steer was not queued.
+	// Why a conditional steer was not queued. 'handled_locally': an input extension consumed the message (or it was empty); treat it as delivered and do not resend. 'not_awaiting_background_work' and 'cancelled': nothing was queued; the client keeps the message.
 	Reason *SteerResultReason `json:"reason,omitempty"`
 }
 

@@ -3930,7 +3930,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The open run is paused waiting solely on background work (the `agent_pause
 	 * { awaiting: true }` state): no loop, prompt, post-prompt work, abort or admitted
-	 * submission in flight, and no job result or peer message already queued to wake it.
+	 * submission in flight, and no job result or peer message already queued to wake it
+	 * (including a finished job's result the job manager is still formatting or delivering).
 	 * A steer with `onlyWhileAwaitingBackgroundWork` queues only while this holds.
 	 */
 	get isAwaitingBackgroundWork(): boolean {
@@ -3943,6 +3944,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming || this.#postPromptTasks.size > 0 || this.#abortUnwinds.size > 0) return false;
 		if (this.#admittedSubmissionCount > 0 || this.#settleCallbackFlushes > 0) return false;
 		if (this.#unsubscribeAgent === undefined || this.#loopEnd?.paused !== true) return false;
+		// A finished job's result queued or in flight in the manager (formatting, artifact
+		// spill, sink retry) has not reached the yield queue yet, but it will wake the run.
+		if (this.#asyncJobManager?.hasPendingDeliveries(this.#agentId ? { ownerId: this.#agentId } : undefined)) {
+			return false;
+		}
 		const sources = this.#wakeSources();
 		return sources !== undefined && !sources.queued;
 	}
@@ -10458,9 +10464,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
 	 *
-	 * @returns `true` when the message was queued; `false` only with
-	 *   `onlyWhileAwaitingBackgroundWork` when the run was not paused waiting solely on
-	 *   background work at the moment of enqueue (nothing is queued then).
+	 * @returns `true` when the message was queued; `false` when nothing was queued: with
+	 *   `onlyWhileAwaitingBackgroundWork` the run was not paused waiting solely on
+	 *   background work at the moment of enqueue, or `isStillValid` returned `false` then.
 	 */
 	async steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<boolean> {
 		const conditional = options?.onlyWhileAwaitingBackgroundWork === true;
@@ -10485,6 +10491,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 			requireAwaitingBackgroundWork: conditional,
+			isStillValid: options?.isStillValid,
 		});
 	}
 
@@ -10757,6 +10764,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * auto-resume is re-enabled only once the message is admitted.
 			 */
 			requireAwaitingBackgroundWork?: boolean;
+			/** Caller's {@link SteerOptions.isStillValid}: re-checked synchronously after every await; `false` queues nothing. */
+			isStillValid?: () => boolean;
 			/**
 			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
 			 * history rewrite) bumps it; if that lands while images are being prepared, the
@@ -10818,6 +10827,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			return false;
 		}
+		// The caller's request was superseded (e.g. its session replaced) during the awaits above.
+		if (options?.isStillValid && !options.isStillValid()) return false;
 		// Conditional steer: a job result queued or its wake loop started during the awaits
 		// above, so the model is already resuming; refuse before anything lands on the queue.
 		if (options?.requireAwaitingBackgroundWork) {
