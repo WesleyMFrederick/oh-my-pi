@@ -15,6 +15,12 @@
 #   k  a staged log changes after its copy was checked, before the row hash (stop, then a rerun)
 #   l  another process holds the work dir's lock; then the lock file cannot be opened
 #   m  verdict.txt holds a cut-off pass line
+#   n  a nested session in a folder named like gc scratch but without gc's owner marker (gc converts it)
+#   o  gc exits nonzero and the run is killed before the verdict; the rerun's gc succeeds
+#   p  something recreates a staged session's folder; the STOP holds until a hand merge, then passes
+#   q  both sessions sit in a dot-prefixed workspace folder
+#   r  as m, but report.txt holds an earlier pass and cannot be rewritten
+#   s  a log path inside session 1 holds a tab (session 1 skipped untouched, session 2 converted)
 # The wrapper needs hash-model-call-rows.ts beside it, so run this from the repo scripts folder.
 #
 # usage: rehearse-back-up-failures.sh <scratch-dir> <transcript> <transcript>
@@ -213,7 +219,7 @@ echo "== j: gc exits nonzero, then the run is killed part-way through the move b
 setup j
 WRAPPER=$(patched j wrapper-gc-fails-killed.sh \
 	-e 's,2> "$WORK/gc.err")$,2> "$WORK/gc.err"; false) # gc fails for case j,' \
-	-e 's,|| die "move back failed (left in staging): $item"$,|| die "move back failed (left in staging): $item"; exit 9 # killed for case j,')
+	-e 's,move_no_replace "$item" "$SESSIONS/$ws/$name" && continue$,move_no_replace "$item" "$SESSIONS/$ws/$name" \&\& exit 9 # killed for case j,')
 [ "$(grep -c 'for case j' "$WRAPPER")" = 2 ] && pass "j: gc failure and kill point set in the scratch copy" || bad "j: scratch copy not patched"
 code=$(run j env)
 unset WRAPPER
@@ -256,6 +262,74 @@ code=$(run m env)
 [ "$code" = 3 ] && head -1 "$SCRATCH/m/work/report.txt" | grep -q '^STOP: verdict.txt holds no recognized result' && pass "m: exit 3, STOP first line" || bad "m: exit $code; $(head -1 "$SCRATCH/m/work/report.txt")"
 ! converted m 1 && ! converted m 2 && [ -f "$SCRATCH/m/work/verdict.txt" ] && pass "m: nothing converted, verdict.txt kept" || bad "m: converted or verdict.txt removed after a bad verdict"
 
+echo "== r: a STOP when report.txt cannot be rewritten"
+setup r
+printf 'count check passed: 2 logs converted' > "$SCRATCH/r/work/verdict.txt"
+echo 'count check passed: 9 logs converted, 9 with a verified copy and the same rows (this gc changed 9, reported 9)' > "$SCRATCH/r/work/report.txt"
+mkdir "$SCRATCH/r/work/report.txt.part" # writing report.txt.part fails
+code=$(run r env)
+[ "$code" = 3 ] && [ ! -e "$SCRATCH/r/work/report.txt" ] && grep -q '^count check passed: 9' "$SCRATCH/r/work/report.txt.stale" && pass "r: exit 3, the earlier pass moved to report.txt.stale" || bad "r: exit $code; report.txt: $(head -1 "$SCRATCH/r/work/report.txt" 2>&1)"
+grep -q '^STOP: verdict.txt holds no recognized result.*report.txt could not be written' "$SCRATCH/r/out.txt" && [ -f "$SCRATCH/r/work/verdict.txt" ] && pass "r: STOP on stderr, verdict.txt kept" || bad "r: stderr: $(cat "$SCRATCH/r/out.txt")"
+
+echo "== s: a tab in a log path inside a session"
+setup s
+t1=$(sed -n 1p "$SCRATCH/s/list")
+mkdir "${t1%.jsonl}/a"$'\t'"b" && cp -p "$(log_of "$t1")" "${t1%.jsonl}/a"$'\t'"b/model-calls.ndjson"
+touch -t 202611040000 "${t1%.jsonl}/a"$'\t'"b/model-calls.ndjson" "${t1%.jsonl}/a"$'\t'"b" "${t1%.jsonl}"
+code=$(run s env)
+[ "$code" = 0 ] && grep -q 'a file path has a tab or newline' "$SCRATCH/s/work/skipped.tsv" && ! converted s 1 && in_place s 1 && pass "s: session 1 skipped and untouched" || bad "s: exit $code; skipped: $(cat "$SCRATCH/s/work/skipped.tsv")"
+converted s 2 && grep -q '^count check passed: 1 logs converted' "$SCRATCH/s/work/report.txt" && pass "s: session 2 converted, count check 1 = 1" || bad "s: $(head -1 "$SCRATCH/s/work/report.txt")"
+
+echo "== n: a nested session in a folder named like gc scratch, without the owner marker"
+setup n
+t1=$(sed -n 1p "$SCRATCH/n/list"); t2=$(sed -n 2p "$SCRATCH/n/list")
+nd="${t1%.jsonl}/.model-calls-backfill-unmarked"
+# A nested transcript with its own header and log: gc finds it by its header and converts its log.
+mkdir -p "$nd/child" && cp -p "$t2" "$nd/child.jsonl" && cp -p "$(log_of "$t2")" "$nd/child/model-calls.ndjson"
+touch -t 202611040000 "$nd/child/model-calls.ndjson" "$nd/child.jsonl" "$nd/child" "$nd" "${t1%.jsonl}"
+nsha=$(shasum -a 256 < "$nd/child/model-calls.ndjson" | cut -d' ' -f1)
+code=$(run n env)
+[ "$code" = 0 ] && pass "n: exit 0" || bad "n: exit $code; $(head -1 "$SCRATCH/n/work/report.txt")"
+grep -qF "$(printf '.model-calls-backfill-unmarked/child/model-calls.ndjson\t%s\t' "$nsha")" "$SCRATCH/n/work/manifest.tsv" && pass "n: the nested log has a verified copy" || bad "n: no manifest row for the nested log"
+grep -q "count check passed: 3 logs converted, 3 with a verified copy" "$SCRATCH/n/work/report.txt" && [ -e "$nd/child/model-calls.pieces" ] && pass "n: gc converted it and the count check counted it (3 = 3)" || bad "n: $(cat "$SCRATCH/n/work/report.txt"); child: $(ls "$nd/child")"
+
+echo "== o: gc fails and the run is killed before the verdict"
+setup o
+WRAPPER=$(patched o wrapper-gc-fails-killed-early.sh \
+	-e 's,2> "$WORK/gc.err")$,2> "$WORK/gc.err"; false) # gc fails for case o,' \
+	-e 's,^	\[ -s "$GCFAIL" \] && gc_status=$(head -1 "$GCFAIL")$,	exit 9 # killed for case o,')
+[ "$(grep -c 'for case o' "$WRAPPER")" = 2 ] && pass "o: gc failure and kill point set in the scratch copy" || bad "o: scratch copy not patched"
+code=$(run o env)
+unset WRAPPER
+[ "$code" = 9 ] && [ ! -e "$SCRATCH/o/work/verdict.txt" ] && [ "$(head -1 "$SCRATCH/o/work/gc-failed.txt")" = 1 ] && pass "o: killed before the verdict, gc failure recorded" || bad "o: exit $code; gc-failed: $(cat "$SCRATCH/o/work/gc-failed.txt" 2>&1)"
+code=$(run o env)
+[ "$code" = 3 ] && head -1 "$SCRATCH/o/work/report.txt" | grep -q '^STOP: gc exited 1' && pass "o: rerun's gc succeeded but the run still stops on the first gc's failure" || bad "o: rerun exit $code; $(head -1 "$SCRATCH/o/work/report.txt")"
+in_place o 1 && in_place o 2 && pass "o: both sessions moved back" || bad "o: sessions not back in place"
+
+echo "== p: something recreates a staged session's folder while it is staged"
+setup p
+t1=$(sed -n 1p "$SCRATCH/p/list")
+WRAPPER=$(patched p wrapper-folder-recreated.sh -e "s,^[[:space:]]*log \"gc start\"\$,	mkdir -p '${t1%.jsonl}'; log \"gc start\" # recreated for case p,")
+[ "$(grep -c 'recreated for case p' "$WRAPPER")" = 1 ] && pass "p: recreate point set in the scratch copy" || bad "p: scratch copy not patched"
+code=$(run p env)
+[ "$code" = 3 ] && head -1 "$SCRATCH/p/work/report.txt" | grep -q '^STOP: 2 staged items not moved back: .*Count check: count check passed: 2 logs converted' && pass "p: exit 3, STOP names the collision and keeps the count check" || bad "p: exit $code; $(head -1 "$SCRATCH/p/work/report.txt")"
+in_place p 2 && [ ! -e "$t1" ] && pass "p: session 2 moved back, session 1's transcript kept staged with its folder" || bad "p: session 2 not back, or session 1's transcript moved back"
+code=$(run p env)
+[ "$code" = 3 ] && [ "$(grep -c 'gc start' "$SCRATCH/p/work/run.log")" = 1 ] && pass "p: rerun stops again without a second gc" || bad "p: rerun exit $code"
+# The hand merge: the recreated folder is empty here, so removing it is the whole merge.
+rmdir "${t1%.jsonl}"
+code=$(run p env)
+unset WRAPPER
+[ "$code" = 0 ] && grep -q '^count check passed: 2 logs converted' "$SCRATCH/p/work/report.txt" && in_place p 1 && converted p 1 && pass "p: after the merge, rerun moves session 1 back and publishes the pass" || bad "p: exit $code; $(head -3 "$SCRATCH/p/work/report.txt")"
+
+echo "== q: sessions in a dot-prefixed workspace folder (gc does not scan these)"
+setup q
+ws=$(basename "$(dirname "$(sed -n 1p "$SCRATCH/q/list")")")
+mv "$SCRATCH/q/sessions/$ws" "$SCRATCH/q/sessions/.dot$ws" && touch -t 202611040000 "$SCRATCH/q/sessions/.dot$ws"
+sed -i '' "s|/sessions/$ws/|/sessions/.dot$ws/|" "$SCRATCH/q/list"
+code=$(run q env)
+[ "$code" = 0 ] && grep -q '^count check passed: 0 logs converted' "$SCRATCH/q/work/report.txt" && pass "q: exit 0, gc converted nothing there and the count check agrees" || bad "q: exit $code; $(head -1 "$SCRATCH/q/work/report.txt")"
+in_place q 1 && in_place q 2 && [ -z "$(ls -A "$SCRATCH/q/work/agent/sessions")" ] && pass "q: both sessions moved back, staging empty" || bad "q: staged: $(ls -A "$SCRATCH/q/work/agent/sessions")"
 ssh -n -o BatchMode=yes "$REMOTE" "rm -rf $RROOT"
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit $fail

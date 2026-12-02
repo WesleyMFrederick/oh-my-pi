@@ -28,8 +28,13 @@
 # row for their current SHA-256 are not copied again. Remote copies are named <rel>.<sha256>.zst, so
 # nothing overwrites an earlier copy.
 # A STOP from the count check (after gc) is sticky: every rerun stops again until someone checks the
-# logs named in run.log by hand and then deletes verdict.txt and pending.tsv. A STOP before gc
+# logs named in run.log by hand and then deletes verdict.txt, pending.tsv and gc-failed.txt. A STOP before gc
 # ("nothing converted") is not sticky: no bytes were converted, so a rerun simply retries.
+# A path recreated while its session was staged (a live omp process writing a model call can recreate
+# the session folder) is never replaced: the move back leaves that item (and its session's transcript)
+# in staging, lists it in collisions.tsv and stops with the count check's result in the STOP line.
+# Every rerun stops again until someone merges each staged item into its original path by hand and
+# empties staging; the next rerun then acts on the saved count check.
 # One run per work dir: the script holds an flock on <work-dir>/run.lock through file descriptor 9
 # for its whole run. The OS frees it when the script and every child that inherited the descriptor
 # have exited (an ssh control master can keep it up to its 60 s ControlPersist).
@@ -73,6 +78,7 @@ LOG=$WORK/run.log
 REPORT=$WORK/report.txt
 PENDING=$WORK/pending.tsv  # <rel> <sha256 before the first gc> <rows sha256 before the first gc>
 VERDICT=$WORK/verdict.txt # the count check's result: written before the move back; kept after a STOP
+GCFAIL=$WORK/gc-failed.txt # first nonzero gc exit and its stderr, kept until a person clears it
 mkdir -p "$STAGE/sessions"
 touch "$MAN" "$SKIPPED"
 # Staging must be a rename, never a copy: a half-copied session would look like a gc change.
@@ -126,21 +132,43 @@ back_up() {
 }
 
 # list_files <dir> <out>: every model-call log and pieces file under <dir>, NUL-separated, into <out>.
-# Skips gc's own scratch folders (.model-calls-backfill-*): a killed gc leaves one, the next gc sweeps
-# it, and its files are rewrites, not originals. Fails when find fails, so a partial listing is never
-# trusted.
+# Skips only what gc skips: files inside a gc scratch folder (.model-calls-backfill-*) that holds gc's
+# owner marker (.omp-backfill-owner). A killed gc leaves one, the next gc sweeps it, and its files are
+# rewrites, not originals. A folder with that name but no marker is listed like any other, because gc
+# converts the logs in it. Fails when find fails, so a partial listing is never trusted.
 list_files() {
-	find "$1" -type d -name '.model-calls-backfill-*' -prune -o \
-		\( -name model-calls.ndjson -o -name model-calls.pieces \) -print0 > "$2"
+	local f d owned=()
+	find "$1" -type f -name .omp-backfill-owner -print0 > "$2.owners" || return 1
+	while IFS= read -r -d '' f <&4; do
+		d=${f%/*}
+		case ${d##*/} in .model-calls-backfill-*) owned+=("$d/") ;; esac
+	done 4< "$2.owners"
+	rm -f "$2.owners"
+	find "$1" \( -name model-calls.ndjson -o -name model-calls.pieces \) -print0 > "$2.all" || return 1
+	: > "$2"
+	while IFS= read -r -d '' f <&4; do
+		for d in ${owned[@]+"${owned[@]}"}; do
+			case $f in "$d"*) continue 2 ;; esac
+		done
+		printf '%s\0' "$f" >> "$2"
+	done 4< "$2.all"
+	rm -f "$2.all"
 }
 
-# stop_report <message>: make <message> the first line of report.txt (once), then exit 3.
+# stop_report <message>: make <message> the first line of report.txt (once), then exit 3. When
+# report.txt cannot be rewritten (a full disk, say), the old report moves to report.txt.stale so an
+# earlier result never reads as this run's, and the STOP goes to stderr. Any saved STOP stays in
+# verdict.txt either way.
 stop_report() {
 	if [ "$(head -1 "$REPORT" 2>/dev/null)" != "STOP: $1" ]; then
-		(
+		if ! (
 			echo "STOP: $1" || exit 1
 			if [ -f "$REPORT" ]; then cat "$REPORT" || exit 1; fi
-		) > "$REPORT.part" && mv "$REPORT.part" "$REPORT"
+		) > "$REPORT.part" || ! mv "$REPORT.part" "$REPORT"; then
+			rm -f "$REPORT.part"
+			[ ! -e "$REPORT" ] || mv -f "$REPORT" "$REPORT.stale" || rm -f "$REPORT"
+			echo "STOP: $1 (report.txt could not be written; any earlier report is now report.txt.stale)" >&2
+		fi
 	fi
 	log "STOP: $1"
 	exit 3
@@ -157,8 +185,8 @@ finish_verdict() {
 		(
 			if [ -f "$REPORT" ]; then cat "$REPORT" || exit 1; fi
 			echo "$v"
-		) > "$REPORT.part" && mv "$REPORT.part" "$REPORT" || die "could not write report.txt; verdict.txt and pending.tsv kept"
-		rm -f "$PENDING" "$VERDICT"
+		) > "$REPORT.part" && mv "$REPORT.part" "$REPORT" || die "could not write report.txt; verdict.txt, pending.tsv and gc-failed.txt kept"
+		rm -f "$PENDING" "$VERDICT" "$GCFAIL"
 		log "$v"
 	elif [[ $v == "STOP: "* ]]; then
 		stop_report "${v#STOP: }"
@@ -184,7 +212,7 @@ convert_and_return() {
 	else
 		check_and_convert
 	fi
-	move_back
+	move_back || stop_report "$(wc -l < "$WORK/collisions.tsv" | tr -d ' ') staged items not moved back: something recreated their original paths while they were staged (see collisions.tsv); they stay in $STAGE/sessions. Count check: $(head -1 "$VERDICT"). Merge each by hand into its original path, empty staging, then rerun"
 	finish_verdict
 }
 
@@ -225,6 +253,12 @@ check_and_convert() {
 	log "gc start"
 	(cd "$HOME" && nice -n 10 omp gc --model-calls --apply --json --agent-dir "$STAGE" > "$WORK/gc.json" 2> "$WORK/gc.err")
 	gc_status=$?
+	# A failed gc is recorded before anything else, so a crash before the verdict cannot lose it; a
+	# rerun's gc (which may succeed on already-converted logs) never replaces the first failure.
+	if [ "$gc_status" != 0 ] && [ ! -s "$GCFAIL" ]; then
+		{ echo "$gc_status"; cat "$WORK/gc.err"; } > "$GCFAIL.part" && mv "$GCFAIL.part" "$GCFAIL" || die "could not record the gc failure"
+	fi
+	[ -s "$GCFAIL" ] && gc_status=$(head -1 "$GCFAIL")
 	gc_converted=$(jq -r '.modelCalls.converted // "unknown"' "$WORK/gc.json" 2>/dev/null || echo unknown)
 	log "gc done: exit $gc_status, converted $gc_converted"
 
@@ -256,27 +290,52 @@ check_and_convert() {
 	if [ "$uncopied" -gt 0 ] || [ "$rows_differ" -gt 0 ] || [ "$gc_converted" != "$changed_now" ]; then
 		echo "STOP: count check failed: $changed_total logs converted, $((changed_total - uncopied)) with a verified copy, $rows_differ with different rows; this gc changed $changed_now and reported $gc_converted"
 	elif [ "$gc_status" != 0 ]; then
-		echo "STOP: gc exited $gc_status (see gc.err): $(grep -m1 '^- ' "$WORK/gc.err" || head -1 "$WORK/gc.err"); counts matched: $changed_total converted, all with a verified copy and the same rows"
+		echo "STOP: gc exited $gc_status (see gc-failed.txt): $(grep -m1 '^- ' "$GCFAIL" || sed -n 2p "$GCFAIL"); counts matched: $changed_total converted, all with a verified copy and the same rows"
 	else
 		echo "count check passed: $changed_total logs converted, $changed_total with a verified copy and the same rows (this gc changed $changed_now, reported $gc_converted)"
 	fi > "$VERDICT.part" && mv "$VERDICT.part" "$VERDICT" || die "could not record the count check"
 }
 
+# move_back: move everything staged back to its original path, never replacing anything there.
+# A path that something recreated while the session was staged (a live omp process can recreate the
+# session folder when it writes a model call) is a collision: that item stays in staging, along with
+# the transcript of a session whose folder collided, and is listed in collisions.tsv. Everything else
+# still moves back. Returns 1 when anything collided.
 move_back() {
-	local wsdir ws pass item
+	local wsdir ws pass item name collided=0 d skip_item
+	: > "$WORK/collisions.tsv"
 	# Folders first, transcripts last: a session is resumable only once its transcript is back, so an
 	# interruption here never lets a resumed session create a new folder where the old one belongs.
-	for wsdir in "$STAGE/sessions"/*/; do
+	# Every workspace and item, dot-prefixed names included (.[!.]* and ..?* skip only . and ..).
+	for wsdir in "$STAGE/sessions"/*/ "$STAGE/sessions"/.[!.]*/ "$STAGE/sessions"/..?*/; do
+		[ -d "$wsdir" ] || continue
 		ws=$(basename "$wsdir")
+		local dirs_collided=()
 		for pass in dirs files; do
-			for item in "$wsdir".??* "$wsdir"*; do
+			for item in "$wsdir".[!.]* "$wsdir"..?* "$wsdir"*; do
 				[ -e "$item" ] || continue
 				if [ -d "$item" ]; then [ $pass = dirs ] || continue; else [ $pass = files ] || continue; fi
-				move_no_replace "$item" "$SESSIONS/$ws/$(basename "$item")" || die "move back failed (left in staging): $item"
+				name=$(basename "$item")
+				skip_item=0
+				for d in ${dirs_collided[@]+"${dirs_collided[@]}"}; do
+					case $name in "$d.jsonl" | ".$d.jsonl."*) skip_item=1 ;; esac
+				done
+				if [ $skip_item = 0 ] && [ ! -e "$SESSIONS/$ws/$name" ] && [ ! -L "$SESSIONS/$ws/$name" ]; then
+					move_no_replace "$item" "$SESSIONS/$ws/$name" && continue
+					[ -e "$SESSIONS/$ws/$name" ] || die "move back failed (left in staging): $item"
+				fi
+				collided=$((collided + 1))
+				[ -d "$item" ] && dirs_collided+=("$name")
+				printf '%s/%s\t%s\n' "$ws" "$name" "$([ $skip_item = 1 ] && echo "kept with its folder" || echo "original path recreated")" >> "$WORK/collisions.tsv"
+				log "not moved back: $ws/$name ($([ $skip_item = 1 ] && echo "kept with its folder" || echo "original path recreated while staged"))"
 			done
 		done
-		rmdir "$wsdir"
+		[ -n "$(ls -A "$wsdir")" ] || rmdir "$wsdir" || die "could not remove empty staging folder: $wsdir"
 	done
+	[ "$collided" = 0 ] || return 1
+	# Fail closed: nothing may stay staged once the move back reports success.
+	[ -z "$(ls -A "$STAGE/sessions")" ] || die "staging not empty after the move back: $(ls -A "$STAGE/sessions" | head -5 | tr '\n' ' ')"
+	rm -f "$WORK/collisions.tsv"
 	log "moved back"
 }
 
@@ -289,11 +348,17 @@ while IFS= read -r transcript <&3; do
 	base=${transcript%.jsonl}
 	ws=$(basename "$(dirname "$transcript")")
 	name=$(basename "$base")
+	# manifest.tsv, pending.tsv and skipped.tsv are tab-separated lines: a tab or newline in a path
+	# would split its record, so such a session is never touched.
+	case $transcript in *$'\t'* | *$'\n'*) skip "$(printf %q "$name")" "tab or newline in its path"; continue ;; esac
 	[ -d "$base" ] || { skip "$name" "session folder missing"; continue; }
 	if [ -n "$(lsof +D "$base" 2>/dev/null)" ] || [ -n "$(lsof "$transcript" 2>/dev/null)" ]; then skip "$name" "files open"; continue; fi
 	if [ -n "$(find "$base" "$transcript" -mtime -1 -print -quit)" ]; then skip "$name" "changed in the last day"; continue; fi
 
 	list_files "$base" "$TMP/session" || { skip "$name" "could not list its files"; continue; }
+	if tr '\0' '\n' < "$TMP/session" | grep -q $'\t' || [ "$(tr -cd '\0' < "$TMP/session" | wc -c)" -ne "$(tr '\0' '\n' < "$TMP/session" | wc -l)" ]; then
+		skip "$name" "a file path has a tab or newline"; continue
+	fi
 	while IFS= read -r -d '' f <&4; do
 		gate
 		rel=${f#"$SESSIONS/"}

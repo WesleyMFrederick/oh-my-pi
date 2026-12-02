@@ -65,11 +65,20 @@ A fourth fresh review of v4 returned "fix first" with four more: a cut-off `verd
 
 A fifth fresh review of v5 returned "incorrect" with two blockers and three should-fixes: a pass line cut off after its prefix still passed; an inherited environment variable let a nested run skip the lock; the lock lived in a `lockf` parent that could die before its child; the pass was appended to `report.txt` without a check before the recovery files were deleted; and a lock file that could not be opened gave exit 73. v6 accepts only a complete pass line, holds the lock on the wrapper's own file descriptor (no variable, no parent), writes the pass through `.part` and keeps the recovery files if that fails, and maps lock errors to exit 1. Cases l and m were made stricter.
 
-A sixth fresh review of v6 found no blockers and one should-fix: if the old `report.txt` could not be read, the rewrite still succeeded and could replace an earlier STOP with a pass. The final version stops on that read failure (exit 1, recovery files kept), in both the pass and the STOP rewrite; a shell probe with an unreadable report confirmed the old STOP stays. The rehearsal below ran on this final version.
+A sixth fresh review of v6 found no blockers and one should-fix: if the old `report.txt` could not be read, the rewrite still succeeded and could replace an earlier STOP with a pass. v6 stops on that read failure (exit 1, recovery files kept), in both the pass and the STOP rewrite; a shell probe with an unreadable report confirmed the old STOP stays.
+
+A seventh fresh review of that commit (4a013ac) returned FAIL with five blockers and one should-fix. v7 fixes all six, and the rehearsal below ran on v7:
+
+- **Scratch-named folders:** the wrapper skipped every `.model-calls-backfill-*` folder, but gc skips only those holding its owner marker, so gc could convert a nested session's log the wrapper never backed up. The wrapper now skips exactly what gc skips (case n).
+- **Lost gc failure:** a crash after a failed gc but before `verdict.txt` let the rerun's gc overwrite the failure and pass. The first nonzero gc exit now goes to `gc-failed.txt` right away and every later verdict reads it (case o).
+- **Recreated folder:** a live omp process can recreate a staged session's folder; the move back then failed on every rerun before the saved verdict reached the report. Now the colliding item and its session's transcript stay staged, `collisions.tsv` lists them, and the run stops with the count check in the STOP line. Every rerun stops again until a person merges by hand and empties staging; then the saved verdict is acted on (case p).
+- **Dot-prefixed workspaces:** the move back missed them, and the run could pass with a session left in staging. It now includes them and fails if anything is still staged. gc does not scan these folders, so their logs come back unconverted (case q).
+- **Report not written:** if a STOP could not rewrite `report.txt` (a full disk), an earlier pass could still head it. Now the old report moves to `report.txt.stale` and the STOP goes to stderr (case r).
+- **Tabs in paths (should-fix):** a tab split a record in the tab-separated files. A session with a tab or newline in any path is now skipped untouched (case s).
 
 ## Rehearsal (`scripts/rehearse-back-up-failures.sh`)
 
-The final rehearsal copied two small idle sessions (64 KB each) into `/tmp/w1046-rehearsal` and ran 67 checks: all passed. Wall time was 29 s and peak memory 180 MB; memory pressure stayed at 1. The real sessions were untouched (SHA-256 checked before and after). The row-hash script imports omp's reader by relative path, so the rehearsal runs from the repo's `scripts` folder or a copy at the same depth whose `packages` links to the repo's.
+The final rehearsal (v7) copied two small idle sessions (64 KB each) into `/tmp/w1046-rehearsal` and ran 19 cases, 85 checks: all passed. Wall time was 40 s and peak memory 181 MB; memory pressure stayed at 1. The real sessions were untouched (SHA-256 checked before and after). The row-hash script imports omp's reader by relative path, so the rehearsal runs from the repo's `scripts` folder or a copy at the same depth whose `packages` links to the repo's.
 
 | Case | How it was caused | Result |
 | --- | --- | --- |
@@ -86,6 +95,12 @@ The final rehearsal copied two small idle sessions (64 KB each) into `/tmp/w1046
 | k. log changes before the row hash | a scratch copy appends a row to log 1 after its copy is checked, just before the row hash | exit 3, first line `STOP: staged log … changed after its copy was checked; nothing converted`; gc never ran, no pieces file. Rerun: backed up the new bytes, count check passed 2 = 2, exit 0 |
 | l. another run holds the lock | a background `lockf` holds `run.lock`; then `run.lock` is replaced by a folder | exit 1 ("another run holds"); nothing staged or converted. Unopenable lock file: exit 1 ("cannot open") |
 | m. cut-off verdict | `verdict.txt` holds `count check passed: 2 logs converted` with no newline | exit 3, first line `STOP: verdict.txt holds no recognized result …`; nothing converted; `verdict.txt` kept |
+| n. unmarked scratch-named folder | a nested transcript and its log placed in `.model-calls-backfill-unmarked/` (no owner marker) inside session 1 | the nested log got a verified copy; gc converted it; count check passed 3 = 3; exit 0 |
+| o. gc fails, killed before the verdict | a scratch copy makes gc exit 1, then exits 9 right after recording it; the real wrapper rerun | killed run left `gc-failed.txt` and no verdict. Rerun: its own gc succeeded, yet exit 3 with `STOP: gc exited 1`; both sessions moved back |
+| p. folder recreated while staged | a scratch copy recreates session 1's folder just before gc | exit 3, `STOP: 2 staged items not moved back … Count check: count check passed: 2 logs converted …`; session 2 back; session 1's folder and transcript kept staged. Rerun: exit 3 again, no second gc. After the hand merge (removing the empty folder): exit 0, session 1 back and converted, pass published |
+| q. dot-prefixed workspace | both sessions moved into `.dot<workspace>/` | exit 0, count check passed 0 = 0 (gc does not scan these folders); both back, staging empty |
+| r. report cannot be rewritten | as m, with an earlier pass in `report.txt` and `report.txt.part` made a folder | exit 3; the earlier pass moved to `report.txt.stale`; STOP on stderr; `verdict.txt` kept |
+| s. tab in a log path | a log copy at `<session 1>/a<TAB>b/model-calls.ndjson` | session 1 skipped untouched ("a file path has a tab or newline"); session 2 converted; count check passed 1 = 1; exit 0 |
 
 Bugs found by the rehearsals and fixed before the final runs:
 
