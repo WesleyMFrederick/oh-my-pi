@@ -118,6 +118,13 @@ describe("model-call pieces", () => {
 		expect(await Array.fromAsync(readModelCallLog(log))).toEqual([row]);
 	});
 
+	it("passes an unencoded row through even when its data is shaped like a reference", async () => {
+		const row = JSON.stringify({ key: "literal", data: { "\u0000": "0123456789abcdef0123456789abcdef" } });
+		await Bun.write(log, `${row}\n`);
+
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual([row]);
+	});
+
 	it("reports rows whose pieces are gone and keeps reading the rest", async () => {
 		const [big] = requestRows() as [string];
 		const small = '{"version":2,"key":"after"}';
@@ -160,6 +167,22 @@ describe("model-call pieces", () => {
 			const stored = (await Bun.file(log).text()).split("\n")[1]!;
 			expect(stored).not.toBe(second);
 			expect(await reader.expand(stored)).toBe(second);
+		} finally {
+			reader.close();
+		}
+	});
+
+	it("indexes a piece whose line was still being written when the reader scanned", async () => {
+		const [row] = requestRows() as [string];
+		const { row: stored, pieces } = encodeModelCallRow(row);
+		const piecesBytes = Buffer.from([...pieces].map(([hash, piece]) => `${hash} ${piece}\n`).join(""));
+		const cut = piecesBytes.length - 10;
+		await Bun.write(modelCallPiecesPath(log), piecesBytes.subarray(0, cut));
+		await Bun.write(log, `${stored}\n`);
+		const reader = await ModelCallPieceReader.open(log);
+		try {
+			await fs.appendFile(modelCallPiecesPath(log), piecesBytes.subarray(cut));
+			expect(await reader.expand(stored)).toBe(row);
 		} finally {
 			reader.close();
 		}

@@ -7,13 +7,17 @@
  * (`model-calls.pieces`), and the row keeps a reference in its place. Pieces nest: a
  * messages array piece holds references to its message pieces.
  *
- * A reference is the JSON object `{"\u0000":"<hash>"}`. Rebuilding a row is pure text
- * substitution, so the rebuilt line is byte-identical to the line the journal would have
- * written without pieces. Rows without references (every row of an older log) pass
- * through untouched, so old logs stay readable as they are.
+ * A reference is the JSON object `{"\u0000":"<hash>"}`. A row that holds references is
+ * stored with the {@link ENCODED_ROW_MARKER} prefix, which no JSON row can start with.
+ * Rebuilding a marked row is pure text substitution, so the rebuilt line is byte-identical
+ * to the line the journal would have written without pieces. Unmarked rows (every row of
+ * an older log, and rows kept as written) pass through untouched, even when their data
+ * looks like a reference, so old logs stay readable as they are.
  *
  * Pieces file line: `<32 hex hash> <piece text>\n`, hash = first 128 bits of SHA-256 of
- * the piece text. Lines whose hash does not match their text (a torn write) are ignored.
+ * the piece text. Lines whose hash does not match their text (a torn write) are ignored;
+ * a reader resumes scanning at an unterminated last line, so it sees that piece once its
+ * write completes.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -23,6 +27,9 @@ export const MODEL_CALL_PIECES_FILE = "model-calls.pieces";
 
 /** Values whose JSON text is shorter than this stay inline. */
 export const MIN_PIECE_CHARS = 512;
+
+/** Prefix of a stored row that references pieces; no serialized JSON row starts with it. */
+export const ENCODED_ROW_MARKER = "~";
 
 const HASH_CHARS = 32;
 /** JSON text that starts a reference; outside a reference it can only open an object whose first key is NUL. */
@@ -109,7 +116,8 @@ export function encodeModelCallRow(text: string): { row: string; pieces: Map<str
 	const [original, stored] = encodeValue(value, pieces, true);
 	// Rebuild is the inverse of this split only when re-serializing reproduces the text.
 	if (original !== text) return { row: text, pieces: new Map() };
-	return { row: stored, pieces };
+	if (pieces.size === 0) return { row: text, pieces };
+	return { row: `${ENCODED_ROW_MARKER}${stored}`, pieces };
 }
 
 // ---------------------------------------------------------------------------
@@ -173,34 +181,44 @@ async function statOrNull(file: string): Promise<fs.Stats | null> {
 	}
 }
 
-/** Hash and text byte range of every intact piece line from byte `start`. */
-async function* scanPieces(
+/**
+ * Report every intact piece line (hash and text byte range) between bytes `start` and `end`.
+ * Returns where a later scan resumes: just past the last line that ended with a newline,
+ * so an unterminated last line (a write still in flight) is scanned again in full.
+ */
+async function scanPieces(
 	file: string,
 	start: number,
-): AsyncGenerator<[hash: string, offset: number, length: number]> {
+	end: number,
+	onPiece: (hash: string, offset: number, length: number) => void,
+): Promise<number> {
 	const decoder = new TextDecoder();
 	let offset = start;
+	let resume = start;
 	try {
-		for await (const line of readLines(Bun.file(file).slice(start).stream())) {
+		for await (const line of readLines(Bun.file(file).slice(start, end).stream())) {
 			const lineStart = offset;
 			offset += line.byteLength + 1;
+			if (offset > end) break;
+			resume = offset;
 			if (line.byteLength <= HASH_CHARS + 1) continue;
 			const head = decoder.decode(line.subarray(0, HASH_CHARS + 1));
 			if (!HASH_LINE_RE.test(head)) continue;
 			const hash = head.slice(0, HASH_CHARS);
 			const textBytes = line.subarray(HASH_CHARS + 1);
 			if (pieceHash(textBytes) !== hash) continue;
-			yield [hash, lineStart + HASH_CHARS + 1, textBytes.byteLength];
+			onPiece(hash, lineStart + HASH_CHARS + 1, textBytes.byteLength);
 		}
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
+	return resume;
 }
 
 async function loadKnown(file: string): Promise<KnownPieces> {
 	const stat = await statOrNull(file);
 	const written = new Map<string, Promise<void>>();
-	for await (const [hash] of scanPieces(file, 0)) written.set(hash, Promise.resolve());
+	if (stat) await scanPieces(file, 0, stat.size, hash => written.set(hash, Promise.resolve()));
 	return { ino: stat?.ino ?? -1, size: stat?.size ?? 0, written };
 }
 
@@ -303,12 +321,9 @@ export class ModelCallPieceReader {
 	async #extend(): Promise<void> {
 		const stat = await statOrNull(this.#file);
 		if (!stat || stat.size <= this.#indexedTo) return;
-		const end = stat.size;
-		for await (const [hash, offset, length] of scanPieces(this.#file, this.#indexedTo)) {
-			if (offset + length > end) break;
+		this.#indexedTo = await scanPieces(this.#file, this.#indexedTo, stat.size, (hash, offset, length) => {
 			if (!this.#index.has(hash)) this.#index.set(hash, [offset, length]);
-		}
-		this.#indexedTo = end;
+		});
 	}
 
 	#read(hash: string): string {
@@ -330,13 +345,14 @@ export class ModelCallPieceReader {
 	 * Throws {@link ModelCallPieceMissingError} when a referenced piece is not on disk.
 	 */
 	async expand(row: string): Promise<string> {
-		if (!row.includes(REF_OPEN)) return row;
+		if (!row.startsWith(ENCODED_ROW_MARKER)) return row;
+		const stored = row.slice(ENCODED_ROW_MARKER.length);
 		try {
-			return this.#expandText(row);
+			return this.#expandText(stored);
 		} catch (error) {
 			if (!(error instanceof ModelCallPieceMissingError)) throw error;
 			await this.#extend();
-			return this.#expandText(row);
+			return this.#expandText(stored);
 		}
 	}
 
@@ -370,7 +386,7 @@ export async function* readModelCallLog(logFile: string, options?: ReadModelCall
 			}
 			if (next.done) return;
 			const row = decoder.decode(next.value);
-			if (!row.includes(REF_OPEN)) {
+			if (!row.startsWith(ENCODED_ROW_MARKER)) {
 				yield row;
 				continue;
 			}
