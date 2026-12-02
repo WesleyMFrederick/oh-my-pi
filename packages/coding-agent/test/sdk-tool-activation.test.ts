@@ -34,6 +34,7 @@ import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-p
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { cfgToolsXdev } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 
 const toolActivationExtension: ExtensionFactory = pi => {
 	pi.registerTool({
@@ -1040,6 +1041,31 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				expect(session.getToolByName("archive_workspace")).toBeUndefined();
 				expect(session.getEnabledToolNames()).not.toContain("archive_workspace");
 				expect(session.getActiveToolNames()).not.toContain("archive_workspace");
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it("Given a maximum [read] and auto-learn turned off after launch, when the host sets [manage_skill], then it is withheld", async () => {
+			// Given
+			const settings = Settings.isolated();
+			cfgAutolearnEnabled.set(settings, true);
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				settings,
+				toolNames: ["read"],
+			});
+			try {
+				expect(session.getToolByName("manage_skill")).toBeDefined();
+				cfgAutolearnEnabled.set(settings, false);
+				await session.reconcileBuiltinTools();
+				expect(session.getToolByName("manage_skill")).toBeUndefined();
+				// When
+				const { withheldToolNames } = await session.refreshRpcHostTools([hostTool("manage_skill")]);
+				// Then
+				expect(withheldToolNames).toEqual(["manage_skill"]);
+				expect(session.getToolByName("manage_skill")).toBeUndefined();
+				expect(session.getEnabledToolNames()).not.toContain("manage_skill");
 			} finally {
 				await session.dispose();
 			}
