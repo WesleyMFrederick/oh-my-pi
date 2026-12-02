@@ -158,17 +158,6 @@ describe("model-call pieces", () => {
 		expect(lines).toEqual([second]);
 	});
 
-	it("counts a complete piece a crash left without its newline instead of storing it again", async () => {
-		const [row] = requestRows() as [string];
-		const [[hash, piece]] = [...encodeModelCallRow(row).pieces] as [[string, string]];
-		await Bun.write(modelCallPiecesPath(log), `${hash} ${piece}`);
-		await appendModelCallRecord(log, row);
-
-		const lines = (await Bun.file(modelCallPiecesPath(log)).text()).split("\n");
-		expect(lines.filter(line => line.startsWith(`${hash} `))).toHaveLength(1);
-		expect(await Array.fromAsync(readModelCallLog(log))).toEqual([row]);
-	});
-
 	it("expands rows appended after a reader opened", async () => {
 		const [first, second] = requestRows() as [string, string];
 		await appendModelCallRecord(log, first);

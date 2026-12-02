@@ -216,17 +216,6 @@ async function scanPieces(
 }
 
 async function loadKnown(file: string): Promise<KnownPieces> {
-	// Terminate a complete last piece a crash left without its newline, so it counts as
-	// written instead of being appended a second time. Re-check even if this path was
-	// checked before: the file may have been replaced since.
-	const key = path.resolve(file);
-	checkedTails.delete(key);
-	try {
-		await repairTail(file);
-	} catch (error) {
-		checkedTails.delete(key);
-		throw error;
-	}
 	const stat = await statOrNull(file);
 	const written = new Map<string, Promise<void>>();
 	if (stat) await scanPieces(file, 0, stat.size, hash => written.set(hash, Promise.resolve()));
