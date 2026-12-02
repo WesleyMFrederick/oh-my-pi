@@ -188,6 +188,11 @@ interface SessionToolsOptions {
 	createThinkTool?: () => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
 	presentationPinnedToolNames?: ReadonlySet<string>;
+	/**
+	 * Launch tool maximum (agent `tools` list or explicit `--tools`). RPC host
+	 * tools outside it are never registered; undefined means no maximum.
+	 */
+	toolNameLimit?: ReadonlySet<string>;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
 	ensureWriteRegistered?: () => Promise<boolean>;
@@ -477,6 +482,7 @@ export class SessionTools {
 	#announcedMounts = new Set<string>();
 	#announcedMountsSeeded = false;
 	#presentationPinnedToolNames: ReadonlySet<string> | undefined;
+	readonly #toolNameLimit: ReadonlySet<string> | undefined;
 	#runtimeSelectedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
 	#systemPromptSources: SystemPromptSources | undefined;
@@ -601,6 +607,7 @@ export class SessionTools {
 			}
 		}
 		this.#presentationPinnedToolNames = options.presentationPinnedToolNames;
+		this.#toolNameLimit = options.toolNameLimit;
 		this.#ensureWriteRegistered = options.ensureWriteRegistered;
 		this.#isDeviceOnlyWrite = options.isDeviceOnlyWrite;
 		this.#deviceOnlyWriteTransportAvailable = this.#isDeviceOnlyWrite?.() === true;
@@ -3026,14 +3033,18 @@ export class SessionTools {
 		}
 	}
 
-	/** Replaces RPC host-owned tools and refreshes the active set before the next model call. */
-	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<void> {
+	/**
+	 * Replaces RPC host-owned tools and refreshes the active set before the next model call.
+	 * Contract: with a launch tool maximum, host tools outside it are withheld: never
+	 * registered, so no later selection can activate them. Returns the withheld names.
+	 */
+	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<{ withheldToolNames: string[] }> {
 		const snapshot = [...rpcTools];
 		return this.runToolRegistryMutation(() => this.#applyRpcHostToolRefresh(snapshot));
 	}
 
-	async #applyRpcHostToolRefresh(rpcTools: AgentTool[]): Promise<void> {
-		const nextToolNames = rpcTools.map(tool => tool.name);
+	async #applyRpcHostToolRefresh(offeredRpcTools: AgentTool[]): Promise<{ withheldToolNames: string[] }> {
+		const nextToolNames = offeredRpcTools.map(tool => tool.name);
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) {
 			throw new Error("RPC host tool names must be unique");
@@ -3057,6 +3068,16 @@ export class SessionTools {
 			this.#toolRegistry.delete(name);
 		}
 		this.#rpcHostToolNames.clear();
+
+		const limit = this.#toolNameLimit;
+		const rpcTools = limit ? offeredRpcTools.filter(tool => limit.has(tool.name)) : offeredRpcTools;
+		const withheldToolNames = limit ? nextToolNames.filter(name => !limit.has(name)) : [];
+		if (limit && withheldToolNames.length > 0) {
+			logger.warn("RPC host tools withheld: outside the launch tool maximum", {
+				toolMaximum: [...limit],
+				withheldToolNames,
+			});
+		}
 
 		const extensionRunner = this.#host.extensionRunner();
 		for (const tool of rpcTools) {
@@ -3085,6 +3106,7 @@ export class SessionTools {
 			for (const [name, tool] of previousRpcHostTools) this.#toolRegistry.set(name, tool);
 			throw error;
 		}
+		return { withheldToolNames };
 	}
 }
 

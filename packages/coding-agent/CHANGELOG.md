@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Fixed RPC host tools bypassing an agent's tool list: with `--agent` (or `--tools`), `set_host_tools` no longer registers or activates host tools outside that maximum. The response lists them in `withheldToolNames` and omp logs a warning. Before, a read-only agent such as `scout` gained every tool the host offered.
 - Prevent harness-caused failures from switching models; retry overload and unknown failures on the same model, and record fallback causes and triggers in session history, advisor switch records, warnings, and parent task results.
 - Fixed finalized Codex turn-rate limits and generic invalid requests bypassing the harness fallback gate, preserved same-model stale replay repair, and kept advisor model switches out of child task fallback results even when an exact-model or provider chain owns the advisor's fallback.
 - Keep the current model on HTTP 429 and short-term throttles from any provider. Explicit account, plan, or billing quota exhaustion can still trigger fallback. Advisor socket failures spend hinted same-model retries before switching.
