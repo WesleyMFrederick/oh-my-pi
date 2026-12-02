@@ -489,6 +489,28 @@ describe("createModelCallJournalStream", () => {
 		expect(errors).toEqual([]);
 	});
 
+	it("a copy never publishes rows beside a stale pieces file", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		const sourceLog = modelCallRecordsPath(source)!;
+		const destinationLog = modelCallRecordsPath(destination)!;
+		await appendModelCallRecord(
+			sourceLog,
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+		);
+		// An earlier copy crashed after its pieces snapshot, before publishing its log.
+		await fs.mkdir(path.dirname(destinationLog), { recursive: true });
+		await fs.copyFile(modelCallPiecesPath(sourceLog), modelCallPiecesPath(destinationLog));
+		await appendModelCallRecord(
+			sourceLog,
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		);
+
+		await copyModelCallRecords(source, destination);
+
+		expect(await Bun.file(destinationLog).exists()).toBe(false);
+	});
+
 	it("copying session artifacts keeps model-call rows readable when the source grows mid-copy", async () => {
 		const source = path.join(dir, "source.jsonl");
 		const destination = path.join(dir, "destination.jsonl");

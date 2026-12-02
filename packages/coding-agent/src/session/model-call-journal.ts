@@ -34,12 +34,13 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 	// Session artifacts and fork paths both copy the same records; the second caller waits for the first.
 	const pending = pendingCopies.get(key);
 	if (pending) return pending;
-	const copyOne = async (from: string, to: string): Promise<"copied" | "skipped" | "failed"> => {
+	const copyOne = async (from: string, to: string): Promise<"copied" | "absent" | "exists" | "failed"> => {
 		try {
 			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
 			return "copied";
 		} catch (error) {
-			if (isEnoent(error) || isEexist(error)) return "skipped";
+			if (isEnoent(error)) return "absent";
+			if (isEexist(error)) return "exists";
 			logger.warn("Failed to copy model-call records", {
 				source: from,
 				destination: to,
@@ -62,7 +63,11 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 		const staged = path.join(directory, `.${MODEL_CALL_RECORDS_FILE}.${process.pid}.${Date.now()}.tmp`);
 		try {
 			if ((await copyOne(source, staged)) !== "copied") return;
-			if ((await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination))) === "failed") return;
+			const pieces = await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination));
+			// A pieces file already at the destination (a crashed or competing copy) may predate the
+			// log snapshot; publishing beside it could leave rows unreadable, so drop them instead.
+			// "absent": the source has no pieces file (old-format rows need none).
+			if (pieces !== "copied" && pieces !== "absent") return;
 			try {
 				await fs.promises.link(staged, destination);
 			} catch (error) {
