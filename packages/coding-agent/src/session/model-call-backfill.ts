@@ -53,6 +53,12 @@ export interface ModelCallBackfillOptions {
 	apply: boolean;
 	/** Test seam: runs after verification, right before the write lock is taken for the final check and swap. */
 	beforeSwap?: () => Promise<void>;
+	/**
+	 * Keeps the exact original bytes before they are replaced: called under the write lock after
+	 * the final unchanged check, right before the renames, with `piecesFile` null when the log has
+	 * none. If it throws, nothing is replaced and the error propagates.
+	 */
+	keepOriginal?: (logFile: string, piecesFile: string | null) => Promise<void>;
 }
 
 /** True for a file `name` (relative to `root`) inside a backfill scratch directory: one holding the owner marker. */
@@ -324,6 +330,7 @@ export async function backfillModelCallLog(
 				(await hashPrefix(logFile, logSize)) === logHasher.digest("hex") &&
 				(!piecesStat || (await hashPrefix(piecesFile, Number(piecesStat.size))) === piecesHasher.digest("hex"));
 			if (!unchanged) return keepOriginals("changed-during-run");
+			await options.keepOriginal?.(logFile, piecesStat ? piecesFile : null);
 			// Pieces first: the new pieces file holds every old piece, so old rows stay readable in between.
 			await fs.promises.rename(scratchPieces, piecesFile);
 			await fs.promises.rename(scratchLog, logFile);

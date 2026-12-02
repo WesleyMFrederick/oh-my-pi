@@ -138,6 +138,45 @@ describe("backfillModelCallLog", () => {
 		expect(await scratchDirs()).toEqual([]);
 	});
 
+	it("replaces nothing when keeping the originals fails, and surfaces the error", async () => {
+		const [first, ...rest] = requestRows("keep");
+		await appendModelCallRecord(log, first!);
+		await fs.appendFile(log, `${rest.join("\n")}\n`);
+		const pieces = modelCallPiecesPath(log);
+		const [logBefore, piecesBefore] = await Promise.all([Bun.file(log).bytes(), Bun.file(pieces).bytes()]);
+		const kept: Array<[string, string | null]> = [];
+
+		const run = backfillModelCallLog(log, {
+			apply: true,
+			keepOriginal: async (logFile, piecesFile) => {
+				kept.push([logFile, piecesFile]);
+				throw new Error("keep dir full");
+			},
+		});
+
+		await expect(run).rejects.toThrow("keep dir full");
+		expect(kept).toEqual([[log, pieces]]);
+		expect(await Bun.file(log).bytes()).toEqual(logBefore);
+		expect(await Bun.file(pieces).bytes()).toEqual(piecesBefore);
+		expect(await scratchDirs()).toEqual([]);
+	});
+
+	it("does not keep originals when the log changes before the swap", async () => {
+		await Bun.write(log, `${requestRows("racing").join("\n")}\n`);
+		const kept: string[] = [];
+
+		const result = await backfillModelCallLog(log, {
+			apply: true,
+			beforeSwap: () => fs.appendFile(log, '{"version":2,"key":"late"}\n'),
+			keepOriginal: async logFile => {
+				kept.push(logFile);
+			},
+		});
+
+		expect(result.status).toBe("changed-during-run");
+		expect(kept).toEqual([]);
+	});
+
 	it("leaves the originals alone when the log is rewritten in place to the same size and mtime", async () => {
 		const original = `${requestRows("same").join("\n")}\n`;
 		await Bun.write(log, original);
