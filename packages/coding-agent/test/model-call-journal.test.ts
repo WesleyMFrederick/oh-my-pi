@@ -27,7 +27,7 @@ import {
 	modelCallPiecesPath,
 	readModelCallLog,
 } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 
@@ -458,6 +458,70 @@ describe("createModelCallJournalStream", () => {
 		await copyModelCallRecords(source, destination);
 
 		expect(await Bun.file(destinationLog).exists()).toBe(false);
+	});
+
+	it("a fork never shows the copied log before its pieces", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(modelCallRecordsPath(source)!, row);
+		const destinationLog = modelCallRecordsPath(destination)!;
+		const copyFile = nodeFs.promises.copyFile;
+		const logVisibleDuringPiecesCopy: boolean[] = [];
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			if (String(to) === modelCallPiecesPath(destinationLog)) {
+				logVisibleDuringPiecesCopy.push(await Bun.file(destinationLog).exists());
+			}
+			await copyFile(from, to, mode);
+		});
+
+		await copyModelCallRecords(source, destination);
+
+		expect(logVisibleDuringPiecesCopy).toEqual([false]);
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(destinationLog, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(lines).toEqual(rows);
+		expect(errors).toEqual([]);
+	});
+
+	it("copying session artifacts keeps model-call rows readable when the source grows mid-copy", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		const sourceLog = modelCallRecordsPath(source)!;
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(sourceLog, row);
+		await Bun.write(path.join(path.dirname(sourceLog), "local", "note.md"), "artifact");
+		const late = JSON.stringify({ version: 2, key: "late", context: { messages: ["late".repeat(200)] } });
+		const copyFile = nodeFs.promises.copyFile;
+		let grown = false;
+		// The session keeps journaling while its artifacts are copied.
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			await copyFile(from, to, mode);
+			if (grown) return;
+			grown = true;
+			await appendModelCallRecord(sourceLog, late);
+		});
+
+		await copySessionArtifacts(source, destination);
+
+		const destinationLog = modelCallRecordsPath(destination)!;
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(destinationLog, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(errors).toEqual([]);
+		// The late row is copied only when it landed before the log snapshot; either way every row reads back.
+		expect(lines.slice(0, rows.length)).toEqual(rows);
+		expect(lines.slice(rows.length).every(line => line === late)).toBe(true);
+		expect(await Bun.file(path.join(path.dirname(destinationLog), "local", "note.md")).text()).toBe("artifact");
 	});
 
 	it("embeds resolved model-call bodies in standalone HTML exports", async () => {

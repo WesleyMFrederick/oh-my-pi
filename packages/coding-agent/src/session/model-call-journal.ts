@@ -31,6 +31,9 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 	const destination = modelCallRecordsPath(destinationSessionFile);
 	if (!source || !destination || path.resolve(source) === path.resolve(destination)) return;
 	const key = path.resolve(destination);
+	// Session artifacts and fork paths both copy the same records; the second caller waits for the first.
+	const pending = pendingCopies.get(key);
+	if (pending) return pending;
 	const copyOne = async (from: string, to: string): Promise<"copied" | "skipped" | "failed"> => {
 		try {
 			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
@@ -46,25 +49,34 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 		}
 	};
 	const copy = (async () => {
+		const directory = path.dirname(destination);
 		try {
-			await fs.promises.mkdir(path.dirname(destination), { recursive: true });
+			await fs.promises.mkdir(directory, { recursive: true });
 		} catch (error) {
 			logger.warn("Failed to copy model-call records", { source, destination, error: String(error) });
 			return;
 		}
-		// Log first: pieces only grow and reach disk before the rows that reference them, so a
-		// later pieces snapshot holds every piece the earlier log snapshot references.
-		const log = await copyOne(source, destination);
-		const pieces = await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination));
-		if (pieces !== "failed" || log !== "copied") return;
-		// Rows without their pieces are unreadable; drop the log this call created.
+		// Snapshot the log first: pieces only grow and reach disk before the rows that reference
+		// them, so a later pieces snapshot holds every piece the earlier log snapshot references.
+		// The log is published last, so no reader sees copied rows before their pieces.
+		const staged = path.join(directory, `.${MODEL_CALL_RECORDS_FILE}.${process.pid}.${Date.now()}.tmp`);
 		try {
-			await fs.promises.rm(destination, { force: true });
-		} catch (error) {
-			logger.warn("Failed to remove model-call records copied without pieces", {
-				destination,
-				error: String(error),
-			});
+			if ((await copyOne(source, staged)) !== "copied") return;
+			if ((await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination))) === "failed") return;
+			try {
+				await fs.promises.link(staged, destination);
+			} catch (error) {
+				// A destination log written meanwhile (the session already moved and kept working) wins.
+				if (!isEexist(error)) {
+					logger.warn("Failed to copy model-call records", { source, destination, error: String(error) });
+				}
+			}
+		} finally {
+			try {
+				await fs.promises.rm(staged, { force: true });
+			} catch (error) {
+				logger.warn("Failed to remove staged model-call records", { staged, error: String(error) });
+			}
 		}
 	})();
 	pendingCopies.set(key, copy);

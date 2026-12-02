@@ -48,7 +48,8 @@ import {
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
-import { copyModelCallRecords } from "./model-call-journal";
+import { copyModelCallRecords, MODEL_CALL_RECORDS_FILE } from "./model-call-journal";
+import { MODEL_CALL_PIECES_FILE } from "./model-call-pieces";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
@@ -186,7 +187,8 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * Copy a session's artifact directory to another session, matching interactive
  * `/fork`. Never overwrites: a destination file written while the copy runs
  * (a session that already moved and kept working) wins over the source's copy.
- * Failures are logged, never thrown.
+ * The model-call log and its pieces are copied separately, in the order that
+ * keeps every copied row readable. Failures are logged, never thrown.
  */
 export async function copySessionArtifacts(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
 	// Artifacts sit beside the journal's real name: a session reached through a
@@ -199,8 +201,13 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
 	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
 	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
+	const modelCallFiles = new Set(
+		[MODEL_CALL_RECORDS_FILE, MODEL_CALL_PIECES_FILE].map(name => path.resolve(sourceArtifactsDir, name)),
+	);
+	let sourceIsDirectory = false;
 	try {
 		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
+			sourceIsDirectory = true;
 			// Create the destination first and merge into it: Bun's `cp` fails with
 			// EEXIST when another writer (the moved session's artifact manager,
 			// `local://`) creates the directory while the copy is starting.
@@ -209,6 +216,7 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 				recursive: true,
 				force: false,
 				errorOnExist: false,
+				filter: source => !modelCallFiles.has(path.resolve(source)),
 			});
 		}
 	} catch (error) {
@@ -220,6 +228,7 @@ export async function copySessionArtifacts(sourceSessionFile: string, destinatio
 			});
 		}
 	}
+	if (sourceIsDirectory) await copyModelCallRecords(realSource, destinationSessionFile);
 }
 
 /** The spill id a file `prefix + name` of a session directory carries (`local/<id>.log`), if any. */
