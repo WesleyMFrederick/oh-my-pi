@@ -489,6 +489,26 @@ describe("createModelCallJournalStream", () => {
 		expect(errors).toEqual([]);
 	});
 
+	it("a copy waits for a copy still arriving at its source", async () => {
+		const [a, b, c] = ["a.jsonl", "b.jsonl", "c.jsonl"].map(name => path.join(dir, name)) as [string, string, string];
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(modelCallRecordsPath(a)!, row);
+
+		const intoB = copyModelCallRecords(a, b);
+		await copyModelCallRecords(b, c);
+		await intoB;
+
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(modelCallRecordsPath(c)!, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(lines).toEqual(rows);
+		expect(errors).toEqual([]);
+	});
+
 	it("a copy never publishes rows beside a stale pieces file", async () => {
 		const source = path.join(dir, "source.jsonl");
 		const destination = path.join(dir, "destination.jsonl");

@@ -34,6 +34,10 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 	// Session artifacts and fork paths both copy the same records; the second caller waits for the first.
 	const pending = pendingCopies.get(key);
 	if (pending) return pending;
+	// A copy into our source may still be staging its log; wait for it so we inherit its rows.
+	// Captured before our own entry exists, so a copy only ever waits on copies started earlier
+	// (no wait cycles, even for concurrent A->B and B->A).
+	const upstream = pendingCopies.get(path.resolve(source));
 	const copyOne = async (from: string, to: string): Promise<"copied" | "absent" | "exists" | "failed"> => {
 		try {
 			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
@@ -50,6 +54,7 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 		}
 	};
 	const copy = (async () => {
+		await upstream;
 		const directory = path.dirname(destination);
 		try {
 			await fs.promises.mkdir(directory, { recursive: true });
