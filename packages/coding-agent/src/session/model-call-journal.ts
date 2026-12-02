@@ -276,46 +276,15 @@ export function createModelCallJournalStream(sm: SessionManager, stream: StreamF
 			})();
 		};
 
-		/**
-		 * Wait for a record write, or only until the call's signal aborts: an aborted call settles
-		 * even while another holder keeps the log's lock. The write itself goes on in the
-		 * background, in order behind the log's queue, and a later failure is logged.
-		 */
-		const untilAborted = (written: Promise<void>): Promise<void> => {
-			const signal = options?.signal;
-			if (!signal) return written;
-			const detach = (): void => {
-				written.catch(error => {
-					logger.warn("Model-call journal could not record an aborted call", {
-						error: error instanceof Error ? error.message : String(error),
-					});
-				});
-			};
-			if (signal.aborted) {
-				detach();
-				return Promise.resolve();
-			}
-			const { promise, resolve, reject } = Promise.withResolvers<void>();
-			const onAbort = (): void => {
-				detach();
-				resolve();
-			};
-			signal.addEventListener("abort", onAbort, { once: true });
-			written.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-			return promise;
-		};
-
 		const run = async (): Promise<void> => {
-			await untilAborted(record({ phase: "request", context: requestSnapshot(context) }));
+			await record({ phase: "request", context: requestSnapshot(context) });
 			await sm.ensureOnDisk();
 			try {
 				const inner = await stream(model, context, {
 					...options,
 					onPayload: async (payload, payloadModel, signal) => {
 						const replacement = await options?.onPayload?.(payload, payloadModel, signal);
-						await untilAborted(
-							record({ phase: "payload", payload: replacement === undefined ? payload : replacement }),
-						);
+						await record({ phase: "payload", payload: replacement === undefined ? payload : replacement });
 						return replacement;
 					},
 				});
@@ -325,12 +294,10 @@ export function createModelCallJournalStream(sm: SessionManager, stream: StreamF
 					if (event.type === "done" || event.type === "error") {
 						terminal = true;
 						const message = event.type === "done" ? event.message : event.error;
-						await untilAborted(
-							record(
-								event.type === "done"
-									? { phase: "response", message }
-									: { phase: "error", message, error: message.errorMessage },
-							),
+						await record(
+							event.type === "done"
+								? { phase: "response", message }
+								: { phase: "error", message, error: message.errorMessage },
 						);
 					}
 					outer.push(event);
@@ -339,22 +306,18 @@ export function createModelCallJournalStream(sm: SessionManager, stream: StreamF
 					// Producers may end(result) without a terminal event; result() still settles.
 					const message = await inner.result();
 					const failed = message.stopReason === "error" || message.stopReason === "aborted";
-					await untilAborted(
-						record(
-							failed ? { phase: "error", message, error: message.errorMessage } : { phase: "response", message },
-						),
+					await record(
+						failed ? { phase: "error", message, error: message.errorMessage } : { phase: "response", message },
 					);
 					outer.end(message);
 				}
 			} catch (error) {
-				await untilAborted(
-					record({ phase: "error", error: error instanceof Error ? error.message : String(error) }).catch(
-						journalError => {
-							logger.warn("Model-call journal could not record a call failure", {
-								error: journalError instanceof Error ? journalError.message : String(journalError),
-							});
-						},
-					),
+				await record({ phase: "error", error: error instanceof Error ? error.message : String(error) })?.catch(
+					journalError => {
+						logger.warn("Model-call journal could not record a call failure", {
+							error: journalError instanceof Error ? journalError.message : String(journalError),
+						});
+					},
 				);
 				throw error;
 			}
