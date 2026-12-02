@@ -10,6 +10,7 @@
 - Added a `judge` frontmatter field for judged (`question`) TTSR rules: it pins the rule to one model selector (e.g. `typesafe/jev-latest`) instead of the `judge` model role, so rules tuned for different judges run side by side. Rules sharing a judge still share one request per output, and a failing judge drops only its own rules' verdicts.
 - Added `whileSkill` / `untilSkill` frontmatter for judged TTSR rules: the rule's question is asked only while the most recently loaded listed skill is a `whileSkill` one (loads are `/skill:<name>` or reading `skill://<name>`), e.g. a requirements-drift check that runs only during `ce-brainstorm`.
 - Added `omp gc --model-calls --apply --keep-originals <dir>`, which keeps each model-call log and pieces file it replaces as a `<path>@<dev>-<ino>` hard link in `<dir>`, and `--only-sessions <file>`, which limits the run to the listed sessions and fails the run if any listed log is skipped.
+- Added the `maxServers` LSP setting: it caps how many shared language servers the omp daemon runs at once across all sessions, freeing unused or long-idle servers first and otherwise waiting (failing with `LspServerQueueTimeoutError` when none frees in time).
 - Added `omp gc --model-calls`, which rewrites idle sessions' existing model-call logs to store repeated pieces once; each rewrite is checked to read back identically before it replaces the log.
 
 ### Changed
@@ -18,9 +19,11 @@
 - Model-call logs store repeated request pieces (system prompt, tools, earlier messages) once in `model-calls.pieces`, making them about 20 times smaller; existing logs read unchanged.
 - Shared language servers now stop 30 seconds after their last session disconnects, down from five minutes, while reconnecting sessions still cancel shutdown.
 - Changed `goal.continuationModes` to default to `["interactive", "rpc"]` so RPC hosts such as Paseo auto-continue active goals.
+- Changed the experimental context notebook's wording (tool description, injected wrapper, near-rollover reminder) to say what the notebook is for: what could not be found again after a rollover, with pointers instead of values for anything a command, file, or the transcript can answer, rewritten when that changes rather than after every step.
 
 ### Fixed
 
+- Fixed RPC host tools bypassing an agent's tool list: with `--agent` (or `--tools`), `set_host_tools` no longer registers or activates host tools outside that maximum. The response lists them in `withheldToolNames` and omp logs a warning. In RPC mode `--tools` may name host tools, such as `--tools read,read_board`. Before, a read-only agent such as `scout` gained every tool the host offered.
 - Prevent harness-caused failures from switching models; retry overload and unknown failures on the same model, and record fallback causes and triggers in session history, advisor switch records, warnings, and parent task results.
 - Fixed finalized Codex turn-rate limits and generic invalid requests bypassing the harness fallback gate, preserved same-model stale replay repair, and kept advisor model switches out of child task fallback results even when an exact-model or provider chain owns the advisor's fallback.
 - Keep the current model on HTTP 429 and short-term throttles from any provider. Explicit account, plan, or billing quota exhaustion can still trigger fallback. Advisor socket failures spend hinted same-model retries before switching.

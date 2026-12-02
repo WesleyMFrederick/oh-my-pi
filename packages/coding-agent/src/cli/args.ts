@@ -476,15 +476,25 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
  * reported as unavailable in this session (e.g. `eval` without a working
  * interpreter), never as unknown; the catalog is listed as "built-in tools",
  * not as available ones.
+ *
+ * With `allowHostToolNames` (RPC modes), names outside the built-in catalog are
+ * accepted: an RPC host may register them later through `set_host_tools`, and
+ * the `--tools` list then bounds which host tools the session keeps.
+ * Unavailable built-ins are still rejected.
  */
-export function validateToolNames(requested: readonly string[] | undefined, known: readonly string[]): void {
+export function validateToolNames(
+	requested: readonly string[] | undefined,
+	known: readonly string[],
+	options?: { allowHostToolNames?: boolean },
+): void {
 	if (!requested) return;
 	const knownNames = new Set(known);
 	const missing = requested.filter(name => !knownNames.has(name));
 	if (missing.length === 0) return;
 	const builtinNames = new Set<string>(BUILTIN_TOOL_NAMES);
 	const unavailable = missing.filter(name => builtinNames.has(name));
-	const unknown = missing.filter(name => !builtinNames.has(name));
+	const unknown = options?.allowHostToolNames ? [] : missing.filter(name => !builtinNames.has(name));
+	if (unavailable.length === 0 && unknown.length === 0) return;
 	const lines: string[] = [];
 	if (unknown.length > 0) {
 		lines.push(`Unknown tool${unknown.length === 1 ? "" : "s"} in --tools: ${unknown.join(", ")}.`);

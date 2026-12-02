@@ -5408,6 +5408,8 @@ pub struct SetHostToolsParams {
 pub struct SetHostToolsResult {
 	#[serde(rename = "toolNames")]
 	pub tool_names: Vec<String>,
+	#[serde(rename = "withheldToolNames", default, skip_serializing_if = "Option::is_none")]
+	pub withheld_tool_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6622,7 +6624,7 @@ impl Command for SetTodosCommand {
 	}
 }
 
-/// Replace the host-owned tools the server may call back into.
+/// Replace the host-owned tools the server may call back into. Tools outside the session's launch tool maximum (agent `tools` or `--tools`) are withheld, never registered, and listed in `withheldToolNames`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetHostToolsCommand {
 	pub tools: Vec<HostToolDefinition>,

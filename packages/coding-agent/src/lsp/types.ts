@@ -398,6 +398,11 @@ export interface LspTransport {
 	readonly pid?: number;
 	/** Present and true on daemon-shared links; `lsp reload` uses it to request a shared-server restart. */
 	readonly sharedMux?: boolean;
+	/**
+	 * Daemon-shared links only, once closed: why the daemon refused the attach (a stale
+	 * reservation), starting with `LspReservationExpiredError:`. A new acquire may succeed.
+	 */
+	readonly attachRefused?: string;
 	kill(): void;
 	peekStderr(): string;
 }

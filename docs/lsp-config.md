@@ -70,8 +70,9 @@ Top-level keys:
 
 - `servers` — map of server name to `ServerConfig` (optional wrapper; flat form is equivalent)
 - `idleTimeoutMs` — disconnect idle language-server clients after this many milliseconds; omitted, zero, and negative values leave idle shutdown disabled. The idle sweep runs once a minute and does not disconnect clients with requests in progress.
+- `maxServers` — cap on shared language servers the omp daemon runs at once across all sessions and projects; omitted, zero, and negative values mean no limit. See "Limit shared language servers" below.
 
-Do not mix wrapped and flat server entries: when `servers` is an object, sibling keys other than `idleTimeoutMs` are not treated as servers.
+Do not mix wrapped and flat server entries: when `servers` is an object, sibling keys other than `idleTimeoutMs` and `maxServers` are not treated as servers.
 
 ## ServerConfig fields
 
@@ -203,6 +204,26 @@ In shared-server mode, disconnecting an idle client does not immediately stop th
 For example, `idleTimeoutMs: 120000` gives roughly 2.5–3.5 minutes from the final request completing to shared-server shutdown, provided all connected clients become idle. Later requests start a server again if it has stopped.
 
 The 30-second shared-server wait is an internal constant, not an LSP configuration field. Already-running clients cache configuration, and a running omp daemon keeps the code it loaded: reload client configuration or start a new OMP session for a changed inactivity timeout, and restart the omp daemon for a changed server wait.
+
+### Limit shared language servers
+
+Each shared language server is its own process (a TypeScript server can use about 2 GB). Cap how many the omp daemon runs at once, machine-wide:
+
+```json
+{
+	"maxServers": 3
+}
+```
+
+When a session needs a new server and the limit is reached, the daemon, in order:
+
+1. reuses a free server of the same kind and project;
+2. stops the least recently used server that no session is attached to;
+3. otherwise waits for a server to free up, up to 15 seconds (counted from the request, including the folder lookup), then fails with `LspServerQueueTimeoutError` instead of starting a private server.
+
+A session keeps its server until it lets go (see the idle timeout above); the daemon never takes a server from an attached session.
+
+The limit is sent with each request, so the daemon applies the value from the requesting session's configuration. A daemon started before this setting existed ignores it until the omp daemon restarts. Server start and queue wait log lines name the asking session, its process id and connection; the stop and freed-for-queue lines name the server and its folder, not who asked.
 
 ### Disable a server for one project, keep it globally
 
