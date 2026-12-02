@@ -149,3 +149,11 @@ The bash staging wrapper is superseded by `omp gc --model-calls --apply --only-s
 - **Space:** the kept links hold the old bytes, so no disk is freed until the off-site send deletes them. Local free 394 GB, Mac mini free 126 GB (measured `df`, 08:00Z). Originals go uncompressed: about 86.6 GB on the Mac mini, leaving about 39 GB (estimate). Send per chunk to keep the peak low.
 - **Reruns:** wait 10 minutes after a chunk before rerunning it; a sooner rerun reports every just-converted log as "skipped (written recently)" and exits 1 (eleventh review, P3, no data risk).
 - **Review:** eleventh review at e850d73 PASS; all nine tenth-round findings re-run with the real command and script (agent ReviewKeepOriginalsFa650f1). Tests 116 pass, 2 skip; typecheck, lint, format clean.
+
+### Restore from the Mac mini
+
+Kept originals live on the Mac mini under `/Users/sf_daddy/w1046-kept/<run folder>/`, one run folder per send (the script prints it: `done: … on macmini:<run folder>`). To restore:
+
+1. Copy the run folder (or one file) back: `/usr/bin/rsync -a "macmini:<run folder>/<path>" <target>`; `-a` keeps the modification time, so gc's 10-minute idle gate treats the file as old.
+2. Check it: `shasum -a 256 <file>` must equal the hash the send verified (or a pre-conversion checksum when one exists).
+3. Put it in place with the session idle: replace that log's converted `model-calls.ndjson` and `model-calls.pieces` with the restored log (and its kept pieces file, if there was one), using the same names without the `@<dev>-<ino>` suffix gc adds. A log with no kept pieces file had none before: delete the converted pieces file.
