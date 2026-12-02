@@ -17,6 +17,7 @@
 - Model-call logs store repeated request pieces (system prompt, tools, earlier messages) once in `model-calls.pieces`, making them about 20 times smaller; existing logs read unchanged.
 - Shared language servers now stop 30 seconds after their last session disconnects, down from five minutes, while reconnecting sessions still cancel shutdown.
 - Changed `goal.continuationModes` to default to `["interactive", "rpc"]` so RPC hosts such as Paseo auto-continue active goals.
+- Changed the experimental context notebook's wording (tool description, injected wrapper, near-rollover reminder) to say what the notebook is for: what could not be found again after a rollover, with pointers instead of values for anything a command, file, or the transcript can answer, rewritten when that changes rather than after every step.
 
 ### Fixed
 
