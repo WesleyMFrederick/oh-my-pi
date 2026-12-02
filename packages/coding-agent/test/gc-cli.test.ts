@@ -3087,54 +3087,191 @@ describe("runGcCommand model-call backfill", () => {
 	const sha256 = async (file: string): Promise<string> =>
 		Bun.CryptoHasher.hash("sha256", await Bun.file(file).bytes(), "hex");
 
+	/** Where `--keep-originals` keeps `file`'s current inode: its path under the sessions root, `@<dev>-<ino>`. */
+	async function keptPath(keepDir: string, file: string): Promise<string> {
+		const stat = await fs.stat(file, { bigint: true });
+		return path.join(keepDir, `${path.relative(getSessionsDir(root), file)}@${stat.dev}-${stat.ino}`);
+	}
+
+	const runKeeping = (keepDir: string) =>
+		runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir } });
+
 	test("--keep-originals hard-links the exact replaced log and pieces file before converting", async () => {
 		const { log, rows } = await writeIdleLog("keep");
 		const pieces = modelCallPiecesPath(log);
 		const [logHash, piecesHash] = await Promise.all([sha256(log), sha256(pieces)]);
 		const keepDir = path.join(root, "kept");
-		const relative = path.relative(getSessionsDir(root), log);
+		const [keptLog, keptPieces] = await Promise.all([keptPath(keepDir, log), keptPath(keepDir, pieces)]);
 
-		const result = await runGcCommand({
-			flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir },
-		});
+		const result = await runKeeping(keepDir);
 
 		expect(result.modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
-		expect(await sha256(path.join(keepDir, relative))).toBe(logHash);
-		expect(await sha256(path.join(keepDir, path.dirname(relative), "model-calls.pieces"))).toBe(piecesHash);
+		expect(await sha256(keptLog)).toBe(logHash);
+		expect(await sha256(keptPieces)).toBe(piecesHash);
 		expect(await sha256(log)).not.toBe(logHash);
 		expect(await Array.fromAsync(readModelCallLog(log))).toEqual(rows);
 		expect(writes.join("")).toContain("model-calls originals kept: 1");
 	});
 
-	test("--keep-originals accepts a link a killed run left, and refuses a different file there", async () => {
+	test("--keep-originals accepts a link a killed run left, and refuses a different file under that name", async () => {
 		const keepDir = path.join(root, "kept");
 		const relinked = await writeIdleLog("relinked");
-		const relinkedDest = path.join(keepDir, path.relative(getSessionsDir(root), relinked.log));
+		const relinkedDest = await keptPath(keepDir, relinked.log);
 		await fs.mkdir(path.dirname(relinkedDest), { recursive: true });
 		await fs.link(relinked.log, relinkedDest);
 		const relinkedHash = await sha256(relinked.log);
 
-		const first = await runGcCommand({
-			flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir },
-		});
+		const first = await runKeeping(keepDir);
 
 		expect(first.modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
 		expect(await sha256(relinkedDest)).toBe(relinkedHash);
 		expect(await Array.fromAsync(readModelCallLog(relinked.log))).toEqual(relinked.rows);
 
 		const clashing = await writeIdleLog("clashing");
-		const clashingDest = path.join(keepDir, path.relative(getSessionsDir(root), clashing.log));
+		const clashingDest = await keptPath(keepDir, clashing.log);
 		await Bun.write(clashingDest, "other bytes\n");
 		const clashingBefore = await Bun.file(clashing.log).bytes();
 
-		const second = await runGcCommand({
-			flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir },
-		});
+		const second = await runKeeping(keepDir);
 
 		expect(second.modelCalls).toMatchObject({ converted: 0, kept: 0 });
-		expect(second.modelCalls?.errors).toEqual([expect.stringContaining("already holds different bytes")]);
+		expect(second.modelCalls?.errors).toEqual([expect.stringContaining("already holds a different file")]);
 		expect(await Bun.file(clashing.log).bytes()).toEqual(clashingBefore);
 		expect(await Bun.file(clashingDest).text()).toBe("other bytes\n");
+	});
+
+	test("--keep-originals keeps both pieces generations when a killed run replaced only the pieces file", async () => {
+		const keepDir = path.join(root, "kept");
+		const { log, rows } = await writeIdleLog("halfway");
+		const pieces = modelCallPiecesPath(log);
+		// The killed run linked both originals, then renamed new pieces into place before dying.
+		const [keptLog, keptOldPieces] = await Promise.all([keptPath(keepDir, log), keptPath(keepDir, pieces)]);
+		await fs.mkdir(path.dirname(keptLog), { recursive: true });
+		await fs.link(log, keptLog);
+		await fs.link(pieces, keptOldPieces);
+		const oldPieces = await Bun.file(pieces).bytes();
+		const extra = "a piece only the new pieces file holds";
+		const extraHash = Bun.CryptoHasher.hash("sha256", extra, "hex").slice(0, 32);
+		const staged = path.join(path.dirname(pieces), "pieces.new");
+		await Bun.write(staged, Buffer.concat([oldPieces, Buffer.from(`${extraHash} ${extra}\n`)]));
+		await fs.rename(staged, pieces);
+		await agePath(pieces);
+		const keptNewPieces = await keptPath(keepDir, pieces);
+		const newPiecesHash = await sha256(pieces);
+
+		const result = await runKeeping(keepDir);
+
+		expect(result.modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
+		expect(await Bun.file(keptOldPieces).bytes()).toEqual(oldPieces);
+		expect(await sha256(keptNewPieces)).toBe(newPiecesHash);
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual(rows);
+	});
+
+	test("--keep-originals keeps every generation when a converted log gains raw rows and converts again", async () => {
+		const keepDir = path.join(root, "kept");
+		const { log, rows } = await writeIdleLog("again");
+		const pieces = modelCallPiecesPath(log);
+		const firstKept = await Promise.all([keptPath(keepDir, log), keptPath(keepDir, pieces)]);
+		const firstHashes = await Promise.all([sha256(log), sha256(pieces)]);
+
+		expect((await runKeeping(keepDir)).modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
+
+		const raw = JSON.stringify({ ...JSON.parse(rows[0]!), key: "again4" });
+		await fs.appendFile(log, `${raw}\n`);
+		await agePath(log);
+		await agePath(pieces);
+		const secondKept = await Promise.all([keptPath(keepDir, log), keptPath(keepDir, pieces)]);
+		const secondHashes = await Promise.all([sha256(log), sha256(pieces)]);
+
+		const again = await runKeeping(keepDir);
+
+		expect(again.modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
+		expect(await Promise.all(firstKept.map(sha256))).toEqual(firstHashes);
+		expect(await Promise.all(secondKept.map(sha256))).toEqual(secondHashes);
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual([...rows, raw]);
+	});
+
+	test("--keep-originals refuses a log with another hard link and replaces nothing", async () => {
+		const keepDir = path.join(root, "kept");
+		const { log } = await writeIdleLog("aliased");
+		await fs.link(log, path.join(root, "alias.ndjson"));
+		const before = await Bun.file(log).bytes();
+
+		const result = await runKeeping(keepDir);
+
+		expect(result.modelCalls).toMatchObject({ converted: 0, kept: 0 });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining("has 2 hard links")]);
+		expect(await Bun.file(log).bytes()).toEqual(before);
+		expect(await Array.fromAsync(new Bun.Glob("**/*").scan(keepDir))).toEqual([]);
+	});
+
+	test("--keep-originals refuses a kept name that is a symlink to the live log", async () => {
+		const keepDir = path.join(root, "kept");
+		const { log } = await writeIdleLog("symlinked");
+		const dest = await keptPath(keepDir, log);
+		await fs.mkdir(path.dirname(dest), { recursive: true });
+		await fs.symlink(log, dest);
+		const before = await Bun.file(log).bytes();
+
+		const result = await runKeeping(keepDir);
+
+		expect(result.modelCalls).toMatchObject({ converted: 0, kept: 0 });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining("already holds a different file")]);
+		expect(await Bun.file(log).bytes()).toEqual(before);
+	});
+
+	test("--keep-originals refuses a keep subfolder that is a symlink into the sessions root", async () => {
+		const keepDir = path.join(root, "kept");
+		const { log } = await writeIdleLog("escaping");
+		await fs.mkdir(keepDir, { recursive: true });
+		await fs.symlink(path.join(getSessionsDir(root), "project"), path.join(keepDir, "project"));
+		const before = await Bun.file(log).bytes();
+
+		const result = await runKeeping(keepDir);
+
+		expect(result.modelCalls).toMatchObject({ converted: 0, kept: 0 });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining("resolves outside")]);
+		expect(await Bun.file(log).bytes()).toEqual(before);
+	});
+
+	test("--only-sessions reports a listed session's skipped log as an error", async () => {
+		const transcript = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
+		const log = modelCallRecordsPath(transcript)!;
+		await Bun.write(log, '{"version":2,"key":"recent"}\n');
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${transcript}\n`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ skippedRecent: 1, converted: 0 });
+		expect(result.modelCalls?.errors).toEqual([
+			expect.stringContaining(`${log}: listed in --only-sessions but skipped`),
+		]);
+	});
+
+	test("--only-sessions reports a listed transcript's log left alone for lacking a session header", async () => {
+		const prompt = "Not a session, just data. ".repeat(60);
+		const rows = [1, 2].map(turn => JSON.stringify({ version: 2, key: `h${turn}`, context: { prompt, turn } }));
+		const notSession = path.join(getSessionsDir(root), "project", "notes.jsonl");
+		await Bun.write(notSession, '{"type":"note","text":"no header"}\n');
+		await agePath(notSession);
+		const logFile = modelCallRecordsPath(notSession)!;
+		await Bun.write(logFile, `${rows.join("\n")}\n`);
+		await agePath(logFile);
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${notSession}\n`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ scanned: 1, logs: 0, converted: 0, listedMissing: [] });
+		expect(result.modelCalls?.errors).toEqual([
+			`${logFile}: listed in --only-sessions but skipped (no session header)`,
+		]);
+		expect(await Bun.file(logFile).text()).toBe(`${rows.join("\n")}\n`);
 	});
 
 	test("--only-sessions converts only the listed sessions and reports listed paths that are missing", async () => {

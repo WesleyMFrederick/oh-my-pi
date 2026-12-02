@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
@@ -443,9 +444,14 @@ export class GcOptionError extends Error {
 	override name = "GcOptionError";
 }
 
-/** A `--keep-originals` destination already holds a file other than the original it would keep. */
+/** A `--keep-originals` name is taken by another file, or the kept link would land outside the keep root. */
 export class KeptOriginalConflictError extends Error {
 	override name = "KeptOriginalConflictError";
+}
+
+/** A file to replace has hard links besides its kept copy, so its kept bytes could still change. */
+export class KeptOriginalAliasError extends Error {
+	override name = "KeptOriginalAliasError";
 }
 
 /** True when `file` is `dir` or lies under it. */
@@ -515,25 +521,40 @@ async function readOnlySessions(file: string): Promise<Set<string>> {
 }
 
 /**
- * Hard-link each of `files` to the same path under `keepDir` as it has under `sessionsRoot`.
- * A link a killed run already made (same file) counts as kept; any other file there is a conflict.
+ * Hard-link each of `files` into `keepDir` as `<path under sessionsRoot>@<dev>-<ino>`, so each
+ * generation of a file keeps its own name. A link a killed run already made (same inode) counts
+ * as kept. Every file is checked before any is linked: a name held by another file, a link that
+ * would resolve outside `keepDir`, or a source with other hard links is refused.
  */
 async function linkOriginals(keepDir: string, sessionsRoot: string, files: string[]): Promise<void> {
+	const pending: Array<{ file: string; dest: string }> = [];
 	for (const file of files) {
-		const dest = path.join(keepDir, path.relative(sessionsRoot, file));
+		const source = await fs.stat(file, { bigint: true });
+		const dest = path.join(keepDir, `${path.relative(sessionsRoot, file)}@${source.dev}-${source.ino}`);
 		await fs.mkdir(path.dirname(dest), { recursive: true });
-		try {
-			await fs.link(file, dest);
-		} catch (error) {
-			if (codeOf(error) !== "EEXIST") throw error;
-			const [source, kept] = await Promise.all([fs.stat(file, { bigint: true }), fs.stat(dest, { bigint: true })]);
-			if (source.dev !== kept.dev || source.ino !== kept.ino) {
-				throw new KeptOriginalConflictError(
-					`${dest} already holds different bytes than ${file}; left ${file} unchanged`,
-				);
-			}
+		if (!isWithin(await fs.realpath(path.dirname(dest)), keepDir)) {
+			throw new KeptOriginalConflictError(`${dest} resolves outside ${keepDir}; left ${file} unchanged`);
 		}
+		let existing: BigIntStats | null = null;
+		try {
+			existing = await fs.lstat(dest, { bigint: true });
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") throw error;
+		}
+		if (existing && (!existing.isFile() || existing.dev !== source.dev || existing.ino !== source.ino)) {
+			throw new KeptOriginalConflictError(
+				`${dest} already holds a different file than ${file}; left ${file} unchanged`,
+			);
+		}
+		// The live name, plus the kept link when a killed run already made it.
+		if (source.nlink > (existing ? 2n : 1n)) {
+			throw new KeptOriginalAliasError(
+				`${file} has ${source.nlink} hard links; another name could change the kept bytes; left ${file} unchanged`,
+			);
+		}
+		if (!existing) pending.push({ file, dest });
 	}
+	for (const { file, dest } of pending) await fs.link(file, dest);
 }
 
 export function collectGcErrors(result: GcResult): string[] {
@@ -2344,6 +2365,10 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		const piecesStat = await statIfPresent(modelCallPiecesPath(log));
 		return !!logStat && logStat.mtimeMs <= cutoffMs && (!piecesStat || piecesStat.mtimeMs <= cutoffMs);
 	};
+	/** A listed session must be converted in full: a skipped log is an error, so the run exits nonzero. */
+	const reportListedSkip = (log: string, reason: string): void => {
+		if (options.onlySessions) result.errors.push(`${log}: listed in --only-sessions but skipped (${reason})`);
+	};
 	for (const transcript of options.track.each("Scanning model-call logs", transcripts)) {
 		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
 		try {
@@ -2355,21 +2380,33 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				const log = modelCallRecordsPath(file);
 				if (!log || !present.has(log)) continue;
 				if (await isQuiet(log)) quiet.push({ transcript: file, log });
-				else result.skippedRecent += 1;
+				else {
+					result.skippedRecent += 1;
+					reportListedSkip(log, "written recently");
+				}
 			}
 			if (quiet.length === 0) continue;
 			tree = await tryAcquireSessionTreeLeases(transcript, files);
 			if (tree === null) {
 				result.skippedLive += quiet.length;
+				for (const { log } of quiet) reportListedSkip(log, "session is live");
 				continue;
 			}
 			for (const { transcript: owner, log } of quiet) {
 				// The root transcript joins the tree by position, not header; a headerless .jsonl owns no log.
-				if (!tree.transcripts.has(owner) || (await readArtifactSessionId(owner)) === undefined) continue;
+				if (!tree.transcripts.has(owner)) {
+					reportListedSkip(log, "not in the session tree");
+					continue;
+				}
+				if ((await readArtifactSessionId(owner)) === undefined) {
+					reportListedSkip(log, "no session header");
+					continue;
+				}
 				try {
 					// A session may have written and released its lease while the tree was scanned.
 					if (!(await isQuiet(log))) {
 						result.skippedRecent += 1;
+						reportListedSkip(log, "written recently");
 						continue;
 					}
 					const backfill = await backfillModelCallLog(log, { apply: options.apply, keepOriginal });
@@ -2392,6 +2429,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 							break;
 						case "changed-during-run":
 							result.changedDuringRun += 1;
+							reportListedSkip(log, "changed during the run");
 							break;
 						case "mismatch":
 							result.mismatches += 1;
