@@ -1,9 +1,14 @@
 #!/bin/bash
-# Copy the folder that `omp gc --model-calls --apply --keep-originals <dir>` filled to another
-# machine, check every file's SHA-256 there, and only then delete the local folder.
+# Copy the files that `omp gc --model-calls --apply --keep-originals <dir>` kept to another machine,
+# check every file's SHA-256 there, and only then delete each local file.
 #
 # usage: send-kept-originals-off-site.sh <keep dir> <ssh host> <remote dir>
-# Any failure prints STOP on stderr, keeps the local folder, and exits nonzero.
+# Each run sends into a new folder <remote dir>/<UTC time>-<pid>, so nothing on the remote is ever
+# overwritten or skipped. Only files with one link are sent: a kept file with more links is still
+# shared with a live log (gc was stopped between linking and swapping) and can still change.
+# Exit 0: everything sent and deleted (or nothing to send). Exit 3: some files were sent, others
+# were left (still shared, arrived late, or changed); rerun. Any failure prints STOP on stderr,
+# deletes nothing, and exits 1 (2 for wrong usage).
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
@@ -18,47 +23,74 @@ stop() {
 }
 
 [ -d "$keep" ] || stop "$keep is not a folder"
+cd "$keep"
 
 # The file list is newline-separated, so a name with a newline would break it.
-odd=$(find "$keep" -name $'*\n*')
+odd=$(find . -name $'*\n*')
 [ -z "$odd" ] || stop "a file name under $keep contains a newline; nothing sent"
 
-list=$(cd "$keep" && find . -type f | LC_ALL=C sort)
+# Counts are captured first, then converted: a failure inside $(( $(...) )) would escape set -e.
+shared=$(find . -type f ! -links 1 | wc -l)
+shared=$((shared))
+list=$(find . -type f -links 1 | LC_ALL=C sort)
 if [ -z "$list" ]; then
+	if [ "$shared" -gt 0 ]; then
+		echo "$shared files still shared with a live log; rerun gc, then this script"
+		exit 3
+	fi
 	echo "nothing to send"
 	exit 0
 fi
-count=$(($(wc -l <<<"$list")))
-bytes=$(cd "$keep" && tr '\n' '\0' <<<"$list" | xargs -0 stat -f %z | awk '{s += $1} END {print s}')
-echo "sending $count files, $bytes bytes to $host:$remote"
+count=$(wc -l <<<"$list")
+count=$((count))
+bytes=$(tr '\n' '\0' <<<"$list" | xargs -0 stat -f %z | awk '{s += $1} END {print s}')
+dest="$remote/$(date -u +%Y%m%dT%H%M%SZ)-$$"
+echo "sending $count files, $bytes bytes to $host:$dest"
 
-qremote=$(printf %q "$remote")
-ssh "$host" "mkdir -p $qremote" || stop "could not create $remote on $host"
+# mkdir without -p on the last part: the run folder must be new.
+ssh "$host" "mkdir -p $(printf %q "$remote") && mkdir $(printf %q "$dest")" ||
+	stop "could not create a new folder $dest on $host"
+qdest=$(printf %q "$dest")
 # macOS /usr/bin/rsync (openrsync) hands the remote path to the remote shell as is, so quote it here.
 # A newer rsync from PATH would quote it again, so pin the system one.
-nice -n 10 /usr/bin/rsync -a --partial "$keep/" "$host:$qremote/" || stop "rsync to $host:$remote failed"
+nice -n 10 /usr/bin/rsync -a --files-from=- ./ "$host:$qdest/" <<<"$list" ||
+	stop "rsync to $host:$dest failed"
 
 # Hash the same sorted list on both sides; command substitution plus pipefail makes any failure stop.
-local_sums=$(cd "$keep" && tr '\n' '\0' <<<"$list" | xargs -0 shasum -a 256) ||
-	stop "local shasum failed"
-remote_sums=$(tr '\n' '\0' <<<"$list" | ssh "$host" "cd $qremote && xargs -0 shasum -a 256") ||
+local_sums=$(tr '\n' '\0' <<<"$list" | xargs -0 shasum -a 256) || stop "local shasum failed"
+remote_sums=$(tr '\n' '\0' <<<"$list" | ssh "$host" "cd $qdest && xargs -0 shasum -a 256") ||
 	stop "remote shasum on $host failed"
 
-local_lines=$(($(wc -l <<<"$local_sums")))
-remote_lines=$(($(wc -l <<<"$remote_sums")))
+local_lines=$(wc -l <<<"$local_sums")
+remote_lines=$(wc -l <<<"$remote_sums")
+local_lines=$((local_lines)) remote_lines=$((remote_lines))
 if [ "$local_sums" != "$remote_sums" ] || [ "$local_lines" -ne "$count" ] || [ "$remote_lines" -ne "$count" ]; then
-	echo "STOP: copy on $host:$remote does not match ($count files, $local_lines local sums, $remote_lines remote sums); $keep kept" >&2
+	echo "STOP: copy on $host:$dest does not match ($count files, $local_lines local sums, $remote_lines remote sums); $keep kept" >&2
 	diff <(echo "$local_sums") <(echo "$remote_sums") | grep '^[<>]' | head -20 >&2 || true
 	exit 1
 fi
 
-# Delete only the verified files: gc may have linked new ones in after the list was taken.
-(cd "$keep" && tr '\n' '\0' <<<"$list" | xargs -0 rm --) || stop "deleting the sent files failed"
-find "$keep" -depth -type d -empty -delete || stop "removing empty folders under $keep failed"
-if [ -d "$keep" ]; then
-	left=$(($(find "$keep" ! -type d | wc -l)))
-	echo "sent $count files, $bytes bytes to $host:$remote and deleted them here"
-	echo "$left files arrived after the list; rerun to send them"
+# Delete a verified file only if it still has one link and still has the bytes that were verified.
+# shasum keeps the list order, so line i of local_sums belongs to line i of list.
+deleted=0
+while IFS= read -r f && IFS= read -r sum <&3; do
+	links=$(stat -f %l -- "$f") || continue
+	[ "$links" -eq 1 ] || continue
+	now=$(shasum -a 256 -- "$f") || continue
+	[ "$now" = "$sum" ] || continue
+	rm -- "$f" || stop "rm $f failed (deleted so far $deleted)"
+	deleted=$((deleted + 1))
+done <<<"$list" 3<<<"$local_sums"
+find . -mindepth 1 -depth -type d -empty -delete || stop "removing empty folders under $keep failed"
+
+left=$(find . ! -type d | wc -l)
+left=$((left))
+if [ "$left" -gt 0 ]; then
+	shared=$(find . -type f ! -links 1 | wc -l)
+	shared=$((shared))
+	echo "sent $count files, $bytes bytes to $host:$dest and deleted the unchanged ones here"
+	[ "$shared" -eq 0 ] || echo "$shared files still shared with a live log; rerun gc, then this script"
+	[ "$left" -eq "$shared" ] || echo "$((left - shared)) files arrived after the list or changed; rerun to send them"
 	exit 3
 fi
-echo "done: $count files, $bytes bytes on $host:$remote"
+echo "done: $count files, $bytes bytes on $host:$dest"
