@@ -172,3 +172,20 @@ Kept originals live on the Mac mini under `/Users/sf_daddy/w1046-kept/<run folde
 - Restore: the smallest log (87,736 bytes) and the largest log of the chunk copied back from the Mac mini: both SHA-256 equal to the hashes taken before conversion.
 - omp reads it: the restored small log with its transcript in a scratch agent folder, `omp gc --model-calls --agent-dir <scratch> --json` → `logs 1, wouldConvert 1, mismatches 0, errors []`, exit 0.
 - Free disk (`df -g /`): local 394 → 397 GB; Mac mini 125 → 122 GB. Memory pressure 1 throughout.
+
+### Stage 3: chunks 2–27 (2026-12-02 12:11–13:54Z, judge GO, nice 10, all measured)
+
+One chunk at a time, each doing the same three steps as Stage 2: convert with `--keep-originals`, send the kept originals to the Mac mini, then copy the smallest kept log back and compare SHA-256. Logs: `~/w1046-full/stage3.log`, one JSON report per chunk at `~/w1046-full/stage3-NNN.json`.
+
+- Convert: 26 chunks, 1,381 logs, `mismatches 0`, `errors 0`, every exit 0; 83,506,174,621 → 3,474,344,542 bytes (4.2 %). Each chunk converted in 20–48 s.
+- Send: 26 of 26 exit 0, 107–304 s per chunk. 26 of 26 sample restores matched their SHA-256. No keep folder is left on this Mac.
+- Stops and holds, in order:
+  - The first hold check matched any command line containing `tsc` or `ci-local`, so it held on a TypeScript language server and on a `gh pr create` title. I narrowed it to the program being run and restarted at chunk 2.
+  - 12:21Z: memory pressure 2 before chunk 3, which is the judge's stop rule. The pressure came from other work, a 4 GB TypeScript server in another worktree. The judge gave GO with automatic pause and resume, and pressure stayed at 1 from then on.
+  - The runner exited after chunk 6 had finished, on a bug in its progress line (start time unset). Fixed, then resumed at chunk 7.
+  - Two gc holds for real typechecks, about 1 min each.
+  - The judge added a rule: stop before a chunk if the Mac mini's free space minus that chunk's original bytes would fall under 30 GB. The runner stopped cleanly after chunk 19, I added the check, and it resumed at 20. Each chunk then logged its projection; the lowest was 42 GB.
+- Free disk (`df -g /`): local 397 → 464 GB; Mac mini 122 → 42 GB, with 85 GB in `~/w1046-kept`. The local gain is smaller than the 80 GB freed because other work kept writing.
+- Wall time 103 min, including the stops.
+
+**Full run totals (Stages 2 and 3):** 27 chunks, 1,564 logs (the whole frozen list), 86.61 → 3.62 GB, 0 mismatches, 0 errors, 27 of 27 restore samples equal. The originals sit uncompressed on the Mac mini, not compressed as the "After the run" estimate above assumed. The 156.4 GB of excluded logs (live or restorable agents, or recently changed, per the "Full run" table) stay unconverted.
