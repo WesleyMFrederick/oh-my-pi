@@ -331,11 +331,12 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	/**
-	 * Stopping and still expected to exit soon: within the shutdown budget plus the
-	 * SIGKILL grace. A process that outlives it no longer holds back freeing another server.
+	 * Freeing a slot soon: the process has already exited (the unit closes shortly),
+	 * or it is stopping within the shutdown budget plus the SIGKILL grace. A process
+	 * that outlives that budget no longer holds back freeing another server.
 	 */
 	get freeing(): boolean {
-		return this.stopping && Date.now() - this.#stoppingSince < STOP_FREEING_MS;
+		return this.#gone || (this.#stopping && Date.now() - this.#stoppingSince < STOP_FREEING_MS);
 	}
 
 	/** When the last session left (or the unit started); orders lingering servers for eviction. */
