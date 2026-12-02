@@ -3046,6 +3046,24 @@ describe("runGcCommand model-call backfill", () => {
 		expect(await Bun.file(userFile).text()).toBe(`${rows.join("\n")}\n`);
 		expect(await fs.exists(path.join(path.dirname(userFile), "model-calls.pieces"))).toBe(false);
 	});
+
+	test("--model-calls leaves the log of a top-level .jsonl with no session header alone", async () => {
+		const prompt = "Not a session, just data. ".repeat(60);
+		const rows = [1, 2].map(turn => JSON.stringify({ version: 2, key: `h${turn}`, context: { prompt, turn } }));
+		const projectDir = path.join(getSessionsDir(root), "project");
+		const notSession = path.join(projectDir, "notes.jsonl");
+		await Bun.write(notSession, '{"type":"note","text":"no header"}\n');
+		await agePath(notSession);
+		const logFile = modelCallRecordsPath(notSession)!;
+		await Bun.write(logFile, `${rows.join("\n")}\n`);
+		await agePath(logFile);
+
+		const result = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+		expect(result.modelCalls).toMatchObject({ logs: 0, converted: 0, errors: [] });
+		expect(await Bun.file(logFile).text()).toBe(`${rows.join("\n")}\n`);
+		expect(await fs.exists(path.join(path.dirname(logFile), "model-calls.pieces"))).toBe(false);
+	});
 });
 
 describe("runGcCommand replay data stripping", () => {

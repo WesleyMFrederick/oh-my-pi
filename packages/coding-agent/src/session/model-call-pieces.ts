@@ -272,7 +272,11 @@ export async function tryLockModelCallLog(logFile: string): Promise<FileLockHand
 	return tryAcquireFileLock(await modelCallLogLockKey(logFile));
 }
 
-/** Run `fn` holding the log's write lock: appends in this process queue, other processes contend. */
+/**
+ * Run `fn` holding the log's write lock: appends in this process queue, other processes contend.
+ * The wait has no deadline: every holder is bounded (one append, or a backfill swap's re-hash
+ * and two renames), and the OS releases a dead holder's lock.
+ */
 async function withLogWriteLock(logFile: string, fn: () => Promise<void>): Promise<void> {
 	const key = path.resolve(logFile);
 	const previous = logWriteQueues.get(key) ?? Promise.resolve();

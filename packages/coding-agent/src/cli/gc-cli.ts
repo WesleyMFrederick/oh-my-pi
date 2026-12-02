@@ -2223,7 +2223,8 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				continue;
 			}
 			for (const { transcript: owner, log } of quiet) {
-				if (!tree.transcripts.has(owner)) continue;
+				// The root transcript joins the tree by position, not header; a headerless .jsonl owns no log.
+				if (!tree.transcripts.has(owner) || (await readArtifactSessionId(owner)) === undefined) continue;
 				try {
 					// A session may have written and released its lease while the tree was scanned.
 					if (!(await isQuiet(log))) {
