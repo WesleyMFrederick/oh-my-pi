@@ -33,6 +33,7 @@ import type {
 	RpcBtwRecordFrame,
 	RpcAvailableSlashCommand,
 	RpcCommand,
+	RpcConditionalSteerResult,
 	RpcDictationFrame,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
@@ -363,6 +364,7 @@ export class RpcClient {
 	#requestId = 0;
 	#protocolVersion: RpcProtocolVersion = 1;
 	#supportsBashExcludeFromContext = false;
+	#supportsConditionalSteer = false;
 	#extensionUiListeners: Set<(req: RpcExtensionUIRequest) => void> = new Set();
 	#abortController = new AbortController();
 
@@ -389,6 +391,7 @@ export class RpcClient {
 		this.#abortController = new AbortController();
 		this.#protocolVersion = 1;
 		this.#supportsBashExcludeFromContext = false;
+		this.#supportsConditionalSteer = false;
 
 		const cliPath = this.options.cliPath ?? "dist/cli.js";
 		const args = ["--mode", "rpc"];
@@ -453,6 +456,7 @@ export class RpcClient {
 				if (!readySettled && isRecord(line) && line.type === "ready") {
 					protocolV2Supported = supportsRpcProtocolV2(line);
 					this.#supportsBashExcludeFromContext = line.supportsBashExcludeFromContext === true;
+					this.#supportsConditionalSteer = line.supportsConditionalSteer === true;
 					readySettled = true;
 					readyResolve();
 					continue;
@@ -745,9 +749,24 @@ export class RpcClient {
 
 	/**
 	 * Queue a steering message to interrupt the agent mid-run.
+	 * With `onlyWhileAwaitingBackgroundWork`, omp queues it only while the run is paused
+	 * waiting solely on background work and returns whether it did (`undefined` otherwise);
+	 * the runtime must advertise `supportsConditionalSteer`.
 	 */
-	async steer(message: string, images?: ImageContent[]): Promise<void> {
-		await this.#send({ type: "steer", message, images });
+	async steer(
+		message: string,
+		images?: ImageContent[],
+		options?: { onlyWhileAwaitingBackgroundWork?: boolean },
+	): Promise<RpcConditionalSteerResult | undefined> {
+		if (options?.onlyWhileAwaitingBackgroundWork !== true) {
+			await this.#send({ type: "steer", message, images });
+			return undefined;
+		}
+		if (!this.#supportsConditionalSteer) {
+			throw new Error("RPC runtime does not support conditional steer");
+		}
+		const response = await this.#send({ type: "steer", message, images, onlyWhileAwaitingBackgroundWork: true });
+		return this.#getData<RpcConditionalSteerResult | null>(response) ?? undefined;
 	}
 
 	/**

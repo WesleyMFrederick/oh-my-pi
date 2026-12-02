@@ -4852,6 +4852,8 @@ type ReadyEvent struct {
 	MaxReassembledFrameBytes  *int64  `json:"maxReassembledFrameBytes,omitempty"`
 	// `bash` accepts `excludeFromContext`; require exactly true before sending excluded commands.
 	SupportsBashExcludeFromContext *bool `json:"supportsBashExcludeFromContext,omitempty"`
+	// `steer` honors `onlyWhileAwaitingBackgroundWork`; require exactly true before sending it (older runtimes ignore the field and steer unconditionally).
+	SupportsConditionalSteer *bool `json:"supportsConditionalSteer,omitempty"`
 }
 
 func (v *ReadyEvent) UnmarshalJSON(data []byte) error {
@@ -4867,6 +4869,7 @@ func (v *ReadyEvent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("maxFrameBytes", &out.MaxFrameBytes)
 	d.optional("maxReassembledFrameBytes", &out.MaxReassembledFrameBytes)
 	d.optional("supportsBashExcludeFromContext", &out.SupportsBashExcludeFromContext)
+	d.optional("supportsConditionalSteer", &out.SupportsConditionalSteer)
 	if d.err != nil {
 		return d.err
 	}
@@ -7326,6 +7329,50 @@ func (v *NegotiateProtocolResult) decodeFrom(raw map[string]json.RawMessage) err
 	return nil
 }
 
+type SteerResult struct {
+	// Whether omp queued the message. When false, see reason: handled_locally means delivered; the others mean the client keeps it.
+	Queued bool `json:"queued"`
+	// Why a conditional steer was not queued. 'handled_locally': an input extension consumed the message (or it was empty); treat it as delivered and do not resend. 'not_awaiting_background_work' and 'cancelled': nothing was queued; the client keeps the message.
+	Reason *SteerResultReason `json:"reason,omitempty"`
+}
+
+func (v *SteerResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SteerResult", v.decodeFrom)
+}
+
+func (v *SteerResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SteerResult
+	d := fieldDecoder{raw: raw, owner: "SteerResult"}
+	d.required("queued", &out.Queued)
+	d.optional("reason", &out.Reason)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type SteerResultReason string
+
+const (
+	SteerResultReasonNotAwaitingBackgroundWork SteerResultReason = "not_awaiting_background_work"
+	SteerResultReasonHandledLocally            SteerResultReason = "handled_locally"
+	SteerResultReasonCancelled                 SteerResultReason = "cancelled"
+)
+
+func (v *SteerResultReason) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SteerResultReason")
+	if err != nil {
+		return err
+	}
+	switch value := SteerResultReason(s); value {
+	case SteerResultReasonNotAwaitingBackgroundWork, SteerResultReasonHandledLocally, SteerResultReasonCancelled:
+		*v = value
+		return nil
+	}
+	return unknownValue("SteerResultReason", s)
+}
+
 type SetSlowModeResult struct {
 	Enabled bool `json:"enabled"`
 }
@@ -7937,11 +7984,15 @@ type SteerCommand struct {
 	Message string `json:"message"`
 	// Images attached to the message.
 	Images []ImageContent `json:"images,omitempty"`
+	// Queue only while the run is paused waiting solely on background work; otherwise refuse and queue nothing. Require ready.supportsConditionalSteer to be true before sending.
+	OnlyWhileAwaitingBackgroundWork *bool `json:"onlyWhileAwaitingBackgroundWork,omitempty"`
 }
 
-// Steer sends "steer": Queue a steering message.
-func (c Commands) Steer(ctx context.Context, p SteerCommand) error {
-	return c.call(ctx, "steer", p, 0, nil)
+// Steer sends "steer": Queue a steering message; the result is present only for a conditional steer.
+func (c Commands) Steer(ctx context.Context, p SteerCommand) (*SteerResult, error) {
+	var out *SteerResult
+	err := c.call(ctx, "steer", p, 0, &out)
+	return out, err
 }
 
 // FollowUpCommand holds the parameters of "follow_up".

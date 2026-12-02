@@ -1299,6 +1299,8 @@ class ReadyEvent:
     max_reassembled_frame_bytes: int | None = None
     supports_bash_exclude_from_context: bool | None = None
     """`bash` accepts `excludeFromContext`; require exactly true before sending excluded commands."""
+    supports_conditional_steer: bool | None = None
+    """`steer` honors `onlyWhileAwaitingBackgroundWork`; require exactly true before sending it (older runtimes ignore the field and steer unconditionally)."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1715,6 +1717,14 @@ class HostUriSchemeDefinition:
 @dataclass(slots=True, frozen=True, kw_only=True)
 class NegotiateProtocolResult:
     protocol_version: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SteerResult:
+    queued: bool
+    """Whether omp queued the message. When false, see reason: handled_locally means delivered; the others mean the client keeps it."""
+    reason: Literal["not_awaiting_background_work", "handled_locally", "cancelled"] | None = None
+    """Why a conditional steer was not queued. 'handled_locally': an input extension consumed the message (or it was empty); treat it as delivered and do not resend. 'not_awaiting_background_work' and 'cancelled': nothing was queued; the client keeps the message."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2788,6 +2798,7 @@ def parse_ready_event(value: object, path: str = "ReadyEvent") -> ReadyEvent:
         max_frame_bytes=optional(payload, "maxFrameBytes", decode_int, path),
         max_reassembled_frame_bytes=optional(payload, "maxReassembledFrameBytes", decode_int, path),
         supports_bash_exclude_from_context=optional(payload, "supportsBashExcludeFromContext", decode_bool, path),
+        supports_conditional_steer=optional(payload, "supportsConditionalSteer", decode_bool, path),
     )
 
 
@@ -3253,6 +3264,14 @@ def parse_negotiate_protocol_result(value: object, path: str = "NegotiateProtoco
     )
 
 
+def parse_steer_result(value: object, path: str = "SteerResult") -> SteerResult:
+    payload = expect_object(value, path)
+    return SteerResult(
+        queued=required(payload, "queued", decode_bool, path),
+        reason=optional(payload, "reason", cast('Decoder[Literal["not_awaiting_background_work", "handled_locally", "cancelled"]]', literal(frozenset({"not_awaiting_background_work", "handled_locally", "cancelled"}))), path),
+    )
+
+
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
@@ -3406,13 +3425,16 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
-        """Queue a steering message."""
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, only_while_awaiting_background_work: bool | None = None) -> SteerResult | None:
+        """Queue a steering message; the result is present only for a conditional steer."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
-        self._command("steer", params)
+        if only_while_awaiting_background_work is not None:
+            params["onlyWhileAwaitingBackgroundWork"] = only_while_awaiting_background_work
+        data = self._command("steer", params)
+        return None if data is None else parse_steer_result(data, "steer")
 
     def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
         """Queue a follow-up message."""
@@ -4231,6 +4253,7 @@ __all__ = [
     "SlashCommandSource",
     "SlashSubcommand",
     "SlowModeScope",
+    "SteerResult",
     "StopReason",
     "StreamingBehavior",
     "SubagentEvent",
@@ -4411,6 +4434,7 @@ __all__ = [
     "parse_shell_fork_outcome",
     "parse_slash_command_input",
     "parse_slash_subcommand",
+    "parse_steer_result",
     "parse_subagent_event",
     "parse_subagent_event_payload",
     "parse_subagent_lifecycle_event",

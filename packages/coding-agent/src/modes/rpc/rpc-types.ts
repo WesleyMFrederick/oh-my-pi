@@ -52,7 +52,14 @@ export type RpcCommand =
 
 	// Prompting
 	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "steer";
+			message: string;
+			images?: ImageContent[];
+			/** Queue only while the run is paused waiting solely on background work; gate on `ready.supportsConditionalSteer`. */
+			onlyWhileAwaitingBackgroundWork?: boolean;
+	  }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
@@ -355,6 +362,15 @@ export interface RpcNavigateTreeResult {
 	editorText?: string;
 }
 
+/**
+ * Conditional `steer` result (`onlyWhileAwaitingBackgroundWork: true`). `handled_locally`: an input
+ * extension consumed the message (or it was empty); treat it as delivered and do not resend.
+ * `not_awaiting_background_work` and `cancelled`: nothing was queued; the client keeps the message.
+ */
+export type RpcConditionalSteerResult =
+	| { queued: true }
+	| { queued: false; reason: "not_awaiting_background_work" | "handled_locally" | "cancelled" };
+
 /** `remove_queued_message` result. */
 export interface RpcRemoveQueuedMessageResult {
 	removed: boolean;
@@ -382,6 +398,8 @@ export interface RpcReadyFrame {
 	maxReassembledFrameBytes: number;
 	/** `bash` accepts `excludeFromContext`; older runtimes omit this capability. Require exactly `true`. */
 	supportsBashExcludeFromContext?: boolean;
+	/** `steer` honors `onlyWhileAwaitingBackgroundWork`; older runtimes omit this capability and steer unconditionally. Require exactly `true`. */
+	supportsConditionalSteer?: boolean;
 }
 
 export interface RpcChunkFrame {
@@ -440,7 +458,17 @@ export type RpcResponse =
 
 	// Prompting (async - events follow)
 	| { id?: string; type: "response"; command: "prompt"; success: true; data?: { agentInvoked: boolean } }
-	| { id?: string; type: "response"; command: "steer"; success: true }
+	| {
+			id?: string;
+			type: "response";
+			command: "steer";
+			success: true;
+			/**
+			 * Present only when the command set `onlyWhileAwaitingBackgroundWork: true`. The server omits
+			 * `data` for an unconditional steer; SDKs decode the absent field as null.
+			 */
+			data?: RpcConditionalSteerResult | null;
+	  }
 	| { id?: string; type: "response"; command: "follow_up"; success: true }
 	| {
 			id?: string;
