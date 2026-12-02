@@ -19,6 +19,7 @@ import {
 	modelCallRecordsPath,
 	resolveModelCallEntries,
 } from "@oh-my-pi/pi-coding-agent/session/model-call-journal";
+import { modelCallPiecesPath } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
@@ -62,9 +63,12 @@ function reply(text: string, stopReason: AssistantMessage["stopReason"] = "stop"
 	};
 }
 
+/** Long enough (over the 512-char piece floor) that every journal test runs through the pieces file. */
+const SYSTEM_PROMPT = "You are a careful coding agent working in a large repository. ".repeat(20);
+
 function contextWith(text: string): Context {
 	return {
-		systemPrompt: ["system"],
+		systemPrompt: [SYSTEM_PROMPT],
 		messages: [{ role: "user", content: text, timestamp: 1 }],
 		tools: [
 			{
@@ -115,7 +119,9 @@ describe("createModelCallJournalStream", () => {
 		await (
 			await createModelCallJournalStream(manager, provider({}, reply("seen")))(model, context, undefined)
 		).result();
-		const text = await Bun.file(modelCallRecordsPath(manager.getSessionFile()!)!).text();
+		const sidecar = modelCallRecordsPath(manager.getSessionFile()!)!;
+		// The request context may live in the pieces file, so check both files together.
+		const text = (await Bun.file(sidecar).text()) + (await Bun.file(modelCallPiecesPath(sidecar)).text());
 		expect(text).toContain("blob:sha256:");
 		expect(text).not.toContain(data);
 		const entries = manager.getEntries();
@@ -191,6 +197,12 @@ describe("createModelCallJournalStream", () => {
 		expect(phase(b, "payload")?.payload).toEqual({ body: "p2" });
 		expect(phase(b, "response")?.message?.content).toEqual([{ type: "text", text: "second answer" }]);
 		expect(JSON.stringify(records)).not.toContain("sk-secret");
+		expect(phase(a, "request")?.context?.systemPrompt).toEqual([SYSTEM_PROMPT]);
+		expect(phase(b, "request")?.context?.systemPrompt).toEqual([SYSTEM_PROMPT]);
+		// Both requests repeat the system prompt; the log stores it once, in the pieces file.
+		const sidecar = modelCallRecordsPath(manager.getSessionFile()!)!;
+		expect((await Bun.file(sidecar).text()).includes(SYSTEM_PROMPT)).toBe(false);
+		expect((await Bun.file(modelCallPiecesPath(sidecar)).text()).split(SYSTEM_PROMPT)).toHaveLength(2);
 		expect(reopened.buildSessionContext().messages).toEqual([]);
 		await reopened.close();
 	});

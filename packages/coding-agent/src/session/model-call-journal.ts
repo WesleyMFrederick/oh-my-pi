@@ -3,9 +3,15 @@ import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Tool } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { getBlobsDir, isEexist, isEnoent, logger, readLines } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { BlobStore } from "./blob-store";
+import {
+	appendModelCallRecord,
+	type ModelCallPieceMissingError,
+	modelCallPiecesPath,
+	readModelCallLog,
+} from "./model-call-pieces";
 import type { SessionEntry } from "./session-entries";
 import { resolveBlobRefsInEntries } from "./session-loader";
 import type { SessionManager } from "./session-manager";
@@ -19,54 +25,38 @@ export function modelCallRecordsPath(sessionFile: string): string | null {
 }
 
 const pendingCopies = new Map<string, Promise<void>>();
-const checkedTails = new Map<string, Promise<void>>();
 
 export async function copyModelCallRecords(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
 	const source = modelCallRecordsPath(sourceSessionFile);
 	const destination = modelCallRecordsPath(destinationSessionFile);
 	if (!source || !destination || path.resolve(source) === path.resolve(destination)) return;
 	const key = path.resolve(destination);
-	const copy = (async () => {
+	const copyOne = async (from: string, to: string): Promise<void> => {
 		try {
-			await fs.promises.mkdir(path.dirname(destination), { recursive: true });
-			await fs.promises.copyFile(source, destination, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
 		} catch (error) {
 			if (isEnoent(error) || isEexist(error)) return;
 			logger.warn("Failed to copy model-call records", {
-				source,
-				destination,
+				source: from,
+				destination: to,
 				error: String(error),
 			});
 		}
+	};
+	const copy = (async () => {
+		try {
+			await fs.promises.mkdir(path.dirname(destination), { recursive: true });
+		} catch (error) {
+			logger.warn("Failed to copy model-call records", { source, destination, error: String(error) });
+			return;
+		}
+		// Pieces first: a copied row must never reference a piece the copy lacks.
+		await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination));
+		await copyOne(source, destination);
 	})();
 	pendingCopies.set(key, copy);
 	await copy;
 	if (pendingCopies.get(key) === copy) pendingCopies.delete(key);
-}
-
-function repairTail(file: string): Promise<void> {
-	const key = path.resolve(file);
-	let pending = checkedTails.get(key);
-	if (!pending) {
-		pending = (async () => {
-			try {
-				const handle = await fs.promises.open(file, "r");
-				try {
-					const { size } = await handle.stat();
-					if (size === 0) return;
-					const last = new Uint8Array(1);
-					await handle.read(last, 0, 1, size - 1);
-					if (last[0] !== 0x0a) await fs.promises.appendFile(file, "\n");
-				} finally {
-					await handle.close();
-				}
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-			}
-		})();
-		checkedTails.set(key, pending);
-	}
-	return pending;
 }
 
 export interface ModelCallJournalData {
@@ -106,11 +96,13 @@ export async function resolveModelCallEntries(sessionFile: string, entries: Sess
 	const file = modelCallRecordsPath(sessionFile);
 	if (keys.size > 0 && file) {
 		await pendingCopies.get(path.resolve(file));
-		const decoder = new TextDecoder();
+		const onUnreadable = (error: ModelCallPieceMissingError): void => {
+			logger.warn("Model-call record references a missing piece", { file, hash: error.hash });
+		};
 		try {
-			for await (const line of readLines(Bun.file(file).stream())) {
+			for await (const line of readModelCallLog(file, { onUnreadable })) {
 				try {
-					const record = JSON.parse(decoder.decode(line)) as ModelCallJournalRecord;
+					const record = JSON.parse(line) as ModelCallJournalRecord;
 					if (record?.version === 2 && keys.has(record.key)) records.set(record.key, record);
 				} catch {
 					// A damaged line must not hide the rest of the call history.
@@ -222,20 +214,13 @@ export function createModelCallJournalStream(sm: SessionManager, stream: StreamF
 				phase: data.phase,
 				model: identity,
 			};
-			const serialized = `${JSON.stringify(truncateForPersistence({ ...pointer, ...data }, blobStore))}\n`;
+			const serialized = JSON.stringify(truncateForPersistence({ ...pointer, ...data }, blobStore));
 			return (async () => {
 				const sessionFile = sm.getSessionId() === sessionId ? sm.getSessionFile()! : originalFile!;
 				const file = modelCallRecordsPath(sessionFile);
 				if (!file) throw new Error("Model-call journal requires a .jsonl session file");
 				await pendingCopies.get(path.resolve(file));
-				try {
-					await repairTail(file);
-					await fs.promises.mkdir(path.dirname(file), { recursive: true });
-					await fs.promises.appendFile(file, serialized);
-				} catch (error) {
-					checkedTails.delete(path.resolve(file));
-					throw error;
-				}
+				await appendModelCallRecord(file, serialized);
 				if (sm.getSessionId() === sessionId) {
 					sm.appendCustomEntry(MODEL_CALL_CUSTOM_TYPE, pointer);
 				} else {
