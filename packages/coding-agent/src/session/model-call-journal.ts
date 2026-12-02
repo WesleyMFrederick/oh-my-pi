@@ -3,9 +3,15 @@ import * as path from "node:path";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Tool } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { getBlobsDir, isEexist, isEnoent, logger, readLines } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { BlobStore } from "./blob-store";
+import {
+	appendModelCallRecord,
+	type ModelCallPieceMissingError,
+	modelCallPiecesPath,
+	readModelCallLog,
+} from "./model-call-pieces";
 import type { SessionEntry } from "./session-entries";
 import { resolveBlobRefsInEntries } from "./session-loader";
 import type { SessionManager } from "./session-manager";
@@ -19,54 +25,85 @@ export function modelCallRecordsPath(sessionFile: string): string | null {
 }
 
 const pendingCopies = new Map<string, Promise<void>>();
-const checkedTails = new Map<string, Promise<void>>();
 
+/**
+ * Copy a session's model-call log and pieces to another session. Registers the copy before its
+ * first await, so appends to the destination started after this call wait for it.
+ */
 export async function copyModelCallRecords(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
-	const source = modelCallRecordsPath(sourceSessionFile);
+	const unresolvedSource = modelCallRecordsPath(sourceSessionFile);
 	const destination = modelCallRecordsPath(destinationSessionFile);
-	if (!source || !destination || path.resolve(source) === path.resolve(destination)) return;
+	if (!unresolvedSource || !destination || path.resolve(unresolvedSource) === path.resolve(destination)) return;
 	const key = path.resolve(destination);
-	const copy = (async () => {
+	// Session artifacts and fork paths both copy the same records; the second caller waits for the first.
+	const pending = pendingCopies.get(key);
+	if (pending) return pending;
+	// A copy into our source may still be staging its log; wait for it so we inherit its rows.
+	// Captured before our own entry exists, so a copy only ever waits on copies started earlier
+	// (no wait cycles, even for concurrent A->B and B->A).
+	const upstream = pendingCopies.get(path.resolve(unresolvedSource));
+	const copyOne = async (from: string, to: string): Promise<"copied" | "absent" | "exists" | "failed"> => {
 		try {
-			await fs.promises.mkdir(path.dirname(destination), { recursive: true });
-			await fs.promises.copyFile(source, destination, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+			return "copied";
 		} catch (error) {
-			if (isEnoent(error) || isEexist(error)) return;
+			if (isEnoent(error)) return "absent";
+			if (isEexist(error)) return "exists";
 			logger.warn("Failed to copy model-call records", {
-				source,
-				destination,
+				source: from,
+				destination: to,
 				error: String(error),
 			});
+			return "failed";
+		}
+	};
+	const copy = (async () => {
+		await upstream;
+		// Records sit beside the journal's real name: a session reached through a symlink keeps
+		// them next to the link's target, not next to the link.
+		let realSource = sourceSessionFile;
+		try {
+			realSource = await fs.promises.realpath(sourceSessionFile);
+		} catch {}
+		const source = modelCallRecordsPath(realSource);
+		if (!source || path.resolve(source) === key) return;
+		const directory = path.dirname(destination);
+		try {
+			await fs.promises.mkdir(directory, { recursive: true });
+		} catch (error) {
+			logger.warn("Failed to copy model-call records", { source, destination, error: String(error) });
+			return;
+		}
+		// Snapshot the log first: pieces only grow and reach disk before the rows that reference
+		// them, so a later pieces snapshot holds every piece the earlier log snapshot references.
+		// The log is published last, so no reader sees copied rows before their pieces.
+		const staged = path.join(directory, `.${MODEL_CALL_RECORDS_FILE}.${process.pid}.${Date.now()}.tmp`);
+		try {
+			if ((await copyOne(source, staged)) !== "copied") return;
+			const pieces = await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination));
+			// A pieces file already at the destination (a crashed or competing copy) may predate the
+			// log snapshot; publishing beside it could leave rows unreadable, so drop them instead.
+			// "absent": the source has no pieces file (old-format rows need none).
+			if (pieces !== "copied" && pieces !== "absent") return;
+			try {
+				await fs.promises.link(staged, destination);
+			} catch (error) {
+				// A destination log written meanwhile (the session already moved and kept working) wins.
+				if (!isEexist(error)) {
+					logger.warn("Failed to copy model-call records", { source, destination, error: String(error) });
+				}
+			}
+		} finally {
+			try {
+				await fs.promises.rm(staged, { force: true });
+			} catch (error) {
+				logger.warn("Failed to remove staged model-call records", { staged, error: String(error) });
+			}
 		}
 	})();
 	pendingCopies.set(key, copy);
 	await copy;
 	if (pendingCopies.get(key) === copy) pendingCopies.delete(key);
-}
-
-function repairTail(file: string): Promise<void> {
-	const key = path.resolve(file);
-	let pending = checkedTails.get(key);
-	if (!pending) {
-		pending = (async () => {
-			try {
-				const handle = await fs.promises.open(file, "r");
-				try {
-					const { size } = await handle.stat();
-					if (size === 0) return;
-					const last = new Uint8Array(1);
-					await handle.read(last, 0, 1, size - 1);
-					if (last[0] !== 0x0a) await fs.promises.appendFile(file, "\n");
-				} finally {
-					await handle.close();
-				}
-			} catch (error) {
-				if (!isEnoent(error)) throw error;
-			}
-		})();
-		checkedTails.set(key, pending);
-	}
-	return pending;
 }
 
 export interface ModelCallJournalData {
@@ -106,11 +143,13 @@ export async function resolveModelCallEntries(sessionFile: string, entries: Sess
 	const file = modelCallRecordsPath(sessionFile);
 	if (keys.size > 0 && file) {
 		await pendingCopies.get(path.resolve(file));
-		const decoder = new TextDecoder();
+		const onUnreadable = (error: ModelCallPieceMissingError): void => {
+			logger.warn("Model-call record references a missing piece", { file, hash: error.hash });
+		};
 		try {
-			for await (const line of readLines(Bun.file(file).stream())) {
+			for await (const line of readModelCallLog(file, { onUnreadable })) {
 				try {
-					const record = JSON.parse(decoder.decode(line)) as ModelCallJournalRecord;
+					const record = JSON.parse(line) as ModelCallJournalRecord;
 					if (record?.version === 2 && keys.has(record.key)) records.set(record.key, record);
 				} catch {
 					// A damaged line must not hide the rest of the call history.
@@ -222,20 +261,13 @@ export function createModelCallJournalStream(sm: SessionManager, stream: StreamF
 				phase: data.phase,
 				model: identity,
 			};
-			const serialized = `${JSON.stringify(truncateForPersistence({ ...pointer, ...data }, blobStore))}\n`;
+			const serialized = JSON.stringify(truncateForPersistence({ ...pointer, ...data }, blobStore));
 			return (async () => {
 				const sessionFile = sm.getSessionId() === sessionId ? sm.getSessionFile()! : originalFile!;
 				const file = modelCallRecordsPath(sessionFile);
 				if (!file) throw new Error("Model-call journal requires a .jsonl session file");
 				await pendingCopies.get(path.resolve(file));
-				try {
-					await repairTail(file);
-					await fs.promises.mkdir(path.dirname(file), { recursive: true });
-					await fs.promises.appendFile(file, serialized);
-				} catch (error) {
-					checkedTails.delete(path.resolve(file));
-					throw error;
-				}
+				await appendModelCallRecord(file, serialized);
 				if (sm.getSessionId() === sessionId) {
 					sm.appendCustomEntry(MODEL_CALL_CUSTOM_TYPE, pointer);
 				} else {

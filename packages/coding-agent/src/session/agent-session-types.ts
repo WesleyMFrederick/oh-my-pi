@@ -367,6 +367,8 @@ export interface AgentSessionConfig {
 	xdev?: XdevState;
 	/** Names pinned top-level during runtime repartitioning. */
 	presentationPinnedToolNames?: ReadonlySet<string>;
+	/** Launch tool maximum (agent `tools` or explicit `--tools`); RPC host tools outside it are never registered. */
+	toolNameLimit?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
 	/** MCP tools of the initial slate presented as eval namespace methods. */

@@ -4407,12 +4407,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					toolSession.deviceOnlyWrite !== true),
 		});
 
-		// Resolve the live inline-descriptors setting against the active model.
-		// `auto` enforces the per-model policy (inline for Gemini, off otherwise), so
-		// a mid-session model switch re-decides it. Prompt and agent (description
-		// pruning) must agree: every prompt rebuild re-syncs the agent's pruning.
-		const resolveInlineToolDescriptors = (): boolean =>
-			shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), (agent?.state.model ?? model)?.id);
+		// Re-evaluate the model and provider policy on model switches. Every
+		// prompt rebuild keeps the rendered inventory and schema pruning in sync.
+		const resolveInlineToolDescriptors = (): boolean => {
+			const activeModel = agent?.state.model ?? model;
+			return shouldInlineToolDescriptors(
+				cfgInlineToolDescriptors.get(settings),
+				activeModel?.id,
+				activeModel?.provider,
+			);
+		};
 		// Latest memory backend instructions rendered for advisor system prompts.
 		// Populated by the initial rebuildSystemPrompt below (before the session is
 		// constructed) and refreshed on every later rebuild via
@@ -4726,6 +4730,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
 		const explicitlyRequestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
+		// The launch list as given, before the session adds built-ins below. RPC host
+		// tools are limited to these names: a built-in the session added (manage_skill
+		// under auto-learn, yield, checkpoint/rewind) never lets a host tool of that name in.
+		const launchToolNameLimit = explicitlyRequestedToolNames && new Set(explicitlyRequestedToolNames);
 		// When `requireYieldTool` is set, the subagent's prompts and idle-reminders demand a
 		// `yield` call to terminate. The tool registry already includes `yield` (see
 		// `createTools`), but an explicit `toolNames` list (agent frontmatter `tools` omits
@@ -5609,6 +5617,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
 			xdev: toolSession.xdev,
 			presentationPinnedToolNames,
+			toolNameLimit: launchToolNameLimit,
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,

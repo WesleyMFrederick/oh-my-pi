@@ -3937,10 +3937,20 @@ pub struct CacheWarmingEndEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FallbackCause {
+	pub origin: FallbackCauseOrigin,
+	pub kind: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetryFallbackAppliedEvent {
 	pub from: String,
 	pub to: String,
 	pub role: String,
+	pub cause: FallbackCause,
+	pub trigger: RetryFallbackAppliedEventTrigger,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reason: Option<String>,
 }
@@ -5413,6 +5423,8 @@ pub struct SetHostToolsParams {
 pub struct SetHostToolsResult {
 	#[serde(rename = "toolNames")]
 	pub tool_names: Vec<String>,
+	#[serde(rename = "withheldToolNames", default, skip_serializing_if = "Option::is_none")]
+	pub withheld_tool_names: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6039,6 +6051,45 @@ impl LogoutAccountType {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FallbackCauseOrigin {
+	#[serde(rename = "harness")]
+	Harness,
+	#[serde(rename = "provider")]
+	Provider,
+	#[serde(rename = "unknown")]
+	Unknown,
+}
+
+impl FallbackCauseOrigin {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Harness => "harness",
+			Self::Provider => "provider",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RetryFallbackAppliedEventTrigger {
+	#[serde(rename = "turn")]
+	Turn,
+	#[serde(rename = "steer")]
+	Steer,
+}
+
+impl RetryFallbackAppliedEventTrigger {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Turn => "turn",
+			Self::Steer => "steer",
+		}
+	}
+}
+
 /// The constant `"cost_cap"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitCostCap;
@@ -6614,7 +6665,7 @@ impl Command for SetTodosCommand {
 	}
 }
 
-/// Replace the host-owned tools the server may call back into.
+/// Replace the host-owned tools the server may call back into. Tools outside the session's launch tool maximum (agent `tools` or `--tools`) are withheld, never registered, and listed in `withheldToolNames`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetHostToolsCommand {
 	pub tools: Vec<HostToolDefinition>,

@@ -132,6 +132,22 @@ describe("--tools discovered-registry validation", () => {
 		expect(error).toBeInstanceOf(CliUsageError);
 		expect((error as Error).message).toBe("Built-in tool unavailable in this session: eval.");
 	});
+
+	it("Given RPC host tool names are allowed, when --tools names an unknown tool, then validation passes", () => {
+		// Given
+		const options = { allowHostToolNames: true };
+		// When / Then
+		expect(() => validateToolNames(["read", "read_board"], ["read"], options)).not.toThrow();
+	});
+
+	it("Given RPC host tool names are allowed, when --tools names an unavailable built-in, then it still throws the unavailable message", () => {
+		// Given
+		const options = { allowHostToolNames: true };
+		// When / Then
+		expect(() => validateToolNames(["eval", "read_board"], ["read"], options)).toThrow(
+			new CliUsageError("Built-in tool unavailable in this session: eval."),
+		);
+	});
 });
 
 describe("enum flag validation", () => {

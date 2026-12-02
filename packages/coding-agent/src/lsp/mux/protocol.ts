@@ -10,7 +10,7 @@
  * methods below.
  */
 import type { UnitScope } from "@oh-my-pi/pi-tui/tools/daemon";
-import { stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
 
 /** Daemon unit kind and `call` module name. */
 export const LSP_MODULE_KIND = "lsp";
@@ -18,10 +18,21 @@ export const LSP_MODULE_KIND = "lsp";
 export const LSP_MODULE_VERSION = 1;
 
 /**
- * `call("lsp", LSP_ACQUIRE_METHOD, LspServerParams)`: reserve the first free
- * instance of the server identity. Result: {@link LspAcquireResult}.
+ * `call("lsp", LSP_ACQUIRE_METHOD, LspAcquireParams)`: reserve the first free
+ * instance of the server identity. Result: {@link LspAcquireResult}. With a
+ * server limit the call may wait for a slot; one that never frees rejects
+ * with a message starting {@link LSP_SERVER_QUEUE_TIMEOUT_ERROR}`:`.
  */
 export const LSP_ACQUIRE_METHOD = "acquire";
+
+/** Prefix (before `:`) of the error message of an acquire that waited out its `waitMs`. */
+export const LSP_SERVER_QUEUE_TIMEOUT_ERROR = "LspServerQueueTimeoutError";
+
+/**
+ * Prefix (before `:`) of the error of an `open` under a server limit whose
+ * reservation expired first: the client must acquire again, not start a server.
+ */
+export const LSP_RESERVATION_EXPIRED_ERROR = "LspReservationExpiredError";
 
 /**
  * `call("lsp", LSP_UNRESERVE_METHOD, LspAcquireResult)`: drop a reservation
@@ -58,20 +69,44 @@ export interface MuxServerExit {
 	stderr: string;
 }
 
-const MUX_SERVER_EXIT_PREFIX = `{"jsonrpc":"2.0","method":"${MUX_SERVER_EXITED_METHOD}"`;
+/**
+ * Only frame the module writes on a tunnel whose attach it refused (the
+ * reservation token is stale or expired), before closing it. A bare close
+ * reads as a server exit; this tells the client to acquire again instead.
+ * Params: {@link MuxAttachRefused}; sent with the same key order as
+ * {@link MUX_SERVER_EXITED_METHOD}.
+ */
+export const MUX_ATTACH_REFUSED_METHOD = "omp/muxAttachRefused";
 
-/** Find the server-exit notification at the end of a tunnel's final bytes. */
-export function parseMuxServerExit(tail: string): MuxServerExit | undefined {
-	const start = tail.lastIndexOf(MUX_SERVER_EXIT_PREFIX);
+/** Payload of {@link MUX_ATTACH_REFUSED_METHOD}. */
+export interface MuxAttachRefused {
+	/** Starts with {@link LSP_RESERVATION_EXPIRED_ERROR}`:`. */
+	message: string;
+}
+
+/** Params of the `method` notification at the end of a tunnel's final bytes. */
+function finalNotificationParams(tail: string, method: string): Record<string, unknown> | undefined {
+	const start = tail.lastIndexOf(`{"jsonrpc":"2.0","method":"${method}"`);
 	if (start < 0) return undefined;
 	try {
-		const message = JSON.parse(tail.slice(start)) as { params?: Partial<MuxServerExit> };
-		const params = message.params;
-		if (typeof params?.code !== "number") return undefined;
-		return { code: params.code, stderr: typeof params.stderr === "string" ? params.stderr : "" };
+		const message: unknown = JSON.parse(tail.slice(start));
+		return isRecord(message) && isRecord(message.params) ? message.params : undefined;
 	} catch {
 		return undefined;
 	}
+}
+
+/** Find the server-exit notification at the end of a tunnel's final bytes. */
+export function parseMuxServerExit(tail: string): MuxServerExit | undefined {
+	const params = finalNotificationParams(tail, MUX_SERVER_EXITED_METHOD);
+	if (typeof params?.code !== "number") return undefined;
+	return { code: params.code, stderr: typeof params.stderr === "string" ? params.stderr : "" };
+}
+
+/** Find the attach-refused notification at the end of a tunnel's final bytes. */
+export function parseMuxAttachRefused(tail: string): MuxAttachRefused | undefined {
+	const params = finalNotificationParams(tail, MUX_ATTACH_REFUSED_METHOD);
+	return typeof params?.message === "string" ? { message: params.message } : undefined;
 }
 
 /** Parameters identifying a reusable server process. */
@@ -92,10 +127,29 @@ export interface LspServerParams {
 	initializationOptions?: unknown;
 }
 
+/**
+ * Params of {@link LSP_ACQUIRE_METHOD}. The queue fields shape only this
+ * call; they are not part of the server identity ({@link muxServerKey}).
+ */
+export interface LspAcquireParams extends LspServerParams {
+	/**
+	 * Machine-wide cap on live servers, from the client's `maxServers` config.
+	 * Absent, zero or negative: no limit.
+	 */
+	maxServers?: number;
+	/** How long to wait for a slot when the limit is reached; the daemon defaults to 15 s. */
+	waitMs?: number;
+}
+
 /** `open` params of an `lsp` unit. */
 export interface LspUnitParams extends LspServerParams {
 	/** Complete spawn environment: the client's base env merged with {@link LspServerParams.env}. */
 	spawnEnv: Record<string, string>;
+	/**
+	 * The acquire's server limit. With one, `open` starts a server only for a
+	 * live reservation, so an expired one cannot exceed the limit.
+	 */
+	maxServers?: number;
 }
 
 /** Result of {@link LSP_ACQUIRE_METHOD}. */

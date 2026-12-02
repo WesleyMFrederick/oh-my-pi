@@ -4566,7 +4566,7 @@ describe("advisor", () => {
 			expect(runtime.halted).toBe(false);
 		});
 
-		it("halts after three transient drop cycles without an intervening success, but not across successes", async () => {
+		it.each(["retry exhaustion", "terminal stop"] as const)("halts after three %s drops", async mode => {
 			const promptInputs: Array<string | AgentMessage[]> = [];
 			let shouldFail = true;
 			const agent: AdvisorAgent = {
@@ -4582,6 +4582,7 @@ describe("advisor", () => {
 			const host: AdvisorRuntimeHost = {
 				snapshotMessages: () => messages,
 				notifyFailure: () => {},
+				onTurnError: () => (mode === "terminal stop" ? "stop" : undefined),
 			};
 			const runtime = new AdvisorRuntime(agent, host, 0);
 

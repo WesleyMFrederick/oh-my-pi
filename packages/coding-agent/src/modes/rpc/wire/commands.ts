@@ -152,9 +152,10 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	},
 	{
 		name: "set_host_tools",
-		doc: "Replace the host-owned tools the server may call back into.",
+		doc: "Replace the host-owned tools the server may call back into. Tools outside the session's launch tool maximum (agent `tools` or `--tools`) are withheld, never registered, and listed in `withheldToolNames`.",
 		params: { tools: "HostToolDefinition[]" },
-		result: { toolNames: "string[]" },
+		// Optional on the wire so SDK clients still decode responses from servers that predate it; this server always sends it.
+		result: { toolNames: "string[]", "withheldToolNames?": "string[]" },
 		unwrap: "toolNames",
 	},
 	{
