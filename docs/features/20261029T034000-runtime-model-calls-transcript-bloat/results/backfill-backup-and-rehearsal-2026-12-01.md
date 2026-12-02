@@ -138,6 +138,14 @@ The 156.4 GB of excluded logs stay unconverted after this run: they belong to li
 
 **Restore test:** each of the 23 logs copied before conversion was read back from the Mac mini, decompressed and hashed: 23 of 23 equal the pre-conversion SHA-256 (06:52Z). The 27 `copied-after-convert` copies hold rebuilt bytes and have no original to compare against.
 
-**Live sessions now:** of the 428 listed sessions, 0 changed in the last 24 h and 0 already have a pieces file (measured 06:51Z). The wrapper re-checks each session right before staging (open files with `lsof`, any change in 24 h) and skips it.
+**Live sessions now:** of the 428 listed sessions, 0 changed in the last 24 h and 0 already have a pieces file (measured 06:51Z). gc itself re-checks every log under each session's lease and quiet cutoff; with `--only-sessions` any skip of a listed log is an error.
 
 **The 12-log real conversion's originals** (`~/w1046-real/backup`, 1.5 GB) are not on the Mac mini (searched by session id). Copying them is a compress-and-upload of 12 files, about 47 MB after compression (estimate at 3 %).
+
+## Run plan at e850d73 (replaces the staging wrapper above, 2026-12-02 08:00Z)
+
+The bash staging wrapper is superseded by `omp gc --model-calls --apply --only-sessions <list> --keep-originals <dir>` (design: `design/keep-originals-inside-gc-2026-12-02.md`). gc hard-links each original log and pieces file into the keep folder under the write lock, before the swap, named `<path>@<dev>-<ino>` per generation. Then `scripts/send-kept-originals-off-site.sh` copies them to a new run folder on the Mac mini, checks every SHA-256 there, and deletes a local kept file only if it still has one link and the same hash.
+
+- **Space:** the kept links hold the old bytes, so no disk is freed until the off-site send deletes them. Local free 394 GB, Mac mini free 126 GB (measured `df`, 08:00Z). Originals go uncompressed: about 86.6 GB on the Mac mini, leaving about 39 GB (estimate). Send per chunk to keep the peak low.
+- **Reruns:** wait 10 minutes after a chunk before rerunning it; a sooner rerun reports every just-converted log as "skipped (written recently)" and exits 1 (eleventh review, P3, no data risk).
+- **Review:** eleventh review at e850d73 PASS; all nine tenth-round findings re-run with the real command and script (agent ReviewKeepOriginalsFa650f1). Tests 116 pass, 2 skip; typecheck, lint, format clean.
