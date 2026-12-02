@@ -149,9 +149,12 @@ and at least one owned background job or child agent can still wake the run whil
 no job result (including one omp is still formatting or delivering) or peer
 message is already queued to wake it. omp checks this before `input` extensions
 run and again after image preparation, right before enqueueing. When the check
-fails omp queues nothing and has no other effect, so the client keeps the message
-(for example, for the next turn) without risking a duplicate or out-of-order
-delivery.
+fails omp queues nothing: no steering-queue entry, no queue update, no `^model`
+mention record, so the client keeps the message (for example, for the next turn)
+without risking a duplicate or out-of-order delivery. Work that runs before the
+final check is not undone: `input` extensions have already seen the message, and
+for a text-only model the image description (which saves the image and may call a
+vision model) may already have run. A resent message reaches them again.
 
 A conditional steer's success response carries `data`:
 
