@@ -31,6 +31,7 @@ import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
 	LSP_RESERVATION_EXPIRED_ERROR,
+	LSP_SERVER_QUEUE_TIMEOUT_ERROR,
 	LSP_UNRESERVE_METHOD,
 	type LspAcquireParams,
 	type LspAcquireResult,
@@ -813,6 +814,8 @@ describe("lsp server limit", () => {
 describe("lsp server queue order", () => {
 	interface FakeChild extends ManagedChild {
 		exit(): void;
+		/** Settles once the module asks the server to shut down. */
+		shutdownRequested: Promise<void>;
 	}
 
 	const queue: QueueParams = { maxServers: 2, waitMs: 60_000 };
@@ -823,9 +826,17 @@ describe("lsp server queue order", () => {
 	function fakeChild(): FakeChild {
 		const pid = 1_000_000 + children.length;
 		const exited = Promise.withResolvers<ChildExit>();
+		const shutdown = Promise.withResolvers<void>();
+		const framer = new MessageFramer(Buffer.alloc(0));
 		return {
 			pid,
-			write: () => true,
+			write: data => {
+				framer.push(Buffer.from(data));
+				for (const text of framer.drain(() => {})) {
+					if ((JSON.parse(text) as RpcMessage).method === "shutdown") shutdown.resolve();
+				}
+				return true;
+			},
 			drained: async () => {},
 			onStdout: () => {},
 			onStderr: () => {},
@@ -835,6 +846,7 @@ describe("lsp server queue order", () => {
 			resumeOutput: () => {},
 			state: () => ({ pid, startedAt: 0, stdin: -1, stdout: -1, stderr: -1 }),
 			exit: () => exited.resolve({ exitCode: 0 }),
+			shutdownRequested: shutdown.promise,
 		};
 	}
 
@@ -877,11 +889,15 @@ describe("lsp server queue order", () => {
 		return { command: "fake-ls", args: [], cwd, env: { FAKE_LS_FLAVOR: name } };
 	}
 
-	async function acquireIn(client: ModuleClient, params: LspServerParams): Promise<LspAcquireResult> {
+	async function acquireIn(
+		client: ModuleClient,
+		params: LspServerParams,
+		overrides: QueueParams = {},
+	): Promise<LspAcquireResult> {
 		return (await lspModule.call?.(
 			context,
 			LSP_ACQUIRE_METHOD,
-			{ ...params, ...queue },
+			{ ...params, ...queue, ...overrides },
 			client,
 			undefined,
 		)) as LspAcquireResult;
@@ -990,5 +1006,38 @@ describe("lsp server queue order", () => {
 		const [, laterReservation] = await Promise.all([head, later]);
 		expect(granted).toEqual(["c", "b"]);
 		expect(laterReservation.key).toBe(lspInstanceKey(muxServerKey(server("b")), 0));
+	}, 5_000);
+
+	test("a cwd lookup that outlasts the caller's wait fails that acquire with the queue timeout and lets later callers in", async () => {
+		stall = { dir: path.join(cwd, "stalled"), lookup: Promise.withResolvers<string>() };
+		const stalled = acquireIn(moduleClient("stalled"), { ...server("a"), cwd: stall.dir }, { waitMs: 50 });
+		const later = acquireIn(moduleClient("later"), server("b"));
+		// The lookup never finishes: only the caller's own wait can end this acquire.
+		await expect(stalled).rejects.toThrow(LSP_SERVER_QUEUE_TIMEOUT_ERROR);
+		expect((await later).key).toBe(lspInstanceKey(muxServerKey(server("b")), 0));
+	}, 5_000);
+
+	test("a server that never exits after its kill grace no longer stops the queue from freeing another idle server", async () => {
+		const a = await startServer(moduleClient("a"), server("a"));
+		const b = await startServer(moduleClient("b"), server("b"));
+		a.tunnel.close();
+		// At the limit, the head waiter stops lingering server a, which ignores the stop and never exits.
+		const head = acquireIn(moduleClient("c"), server("c"));
+		await drain();
+		await a.child.shutdownRequested;
+		let bStopped = false;
+		void b.child.shutdownRequested.then(() => {
+			bStopped = true;
+		});
+		b.tunnel.close();
+		await drain();
+		// Within a's kill grace its exit is still expected: idle server b is left alone.
+		expect(bStopped).toBe(false);
+
+		// Past the grace, the queue's periodic recheck frees b for the waiter instead.
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+		await b.child.shutdownRequested;
+		b.child.exit();
+		expect((await head).key).toBe(lspInstanceKey(muxServerKey(server("c")), 0));
 	}, 5_000);
 });

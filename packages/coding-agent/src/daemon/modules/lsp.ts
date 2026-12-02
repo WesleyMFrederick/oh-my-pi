@@ -51,6 +51,8 @@ import { projectScope, scopeKey, type UnitPolicy, type UnitScope } from "../prot
 const SERVER_LINGER_MS = 30 * 1_000;
 const SHUTDOWN_BUDGET_MS = 2_000;
 const KILL_GRACE_MS = 2_000;
+/** How long after stopping began a server still counts as about to free its slot. */
+const STOP_FREEING_MS = SHUTDOWN_BUDGET_MS + KILL_GRACE_MS + 1_000;
 /** How long a tunnel told its server exited may stay open to flush before the unit closes it. */
 const EXITED_LINK_CLOSE_MS = 2_000;
 /** How long an acquired instance key stays reserved for the attach that follows. */
@@ -264,6 +266,8 @@ class LspServerUnit implements ModuleUnit {
 	#nextId = 1;
 	#nextClientId = 1;
 	#stopping = false;
+	/** When stopping began; past {@link STOP_FREEING_MS} the queue stops counting on this exit. */
+	#stoppingSince = 0;
 	#gone = false;
 	#stopReason?: string;
 	#stderrTail = "";
@@ -324,6 +328,14 @@ class LspServerUnit implements ModuleUnit {
 	/** Being stopped or already exited; its slot frees once {@link exited} settles. */
 	get stopping(): boolean {
 		return this.#stopping || this.#gone;
+	}
+
+	/**
+	 * Stopping and still expected to exit soon: within the shutdown budget plus the
+	 * SIGKILL grace. A process that outlives it no longer holds back freeing another server.
+	 */
+	get freeing(): boolean {
+		return this.stopping && Date.now() - this.#stoppingSince < STOP_FREEING_MS;
 	}
 
 	/** When the last session left (or the unit started); orders lingering servers for eviction. */
@@ -414,10 +426,10 @@ class LspServerUnit implements ModuleUnit {
 	async stop(reason: string): Promise<void> {
 		this.#stopReason ??= reason;
 		if (!this.#gone && !this.#stopping) {
-			this.#stopping = true;
+			this.#markStopping();
 			await this.#shutdownGracefully();
 		}
-		this.#stopping = true;
+		this.#markStopping();
 		if (!this.#gone) this.#child.kill();
 		const timer = setTimeout(() => {
 			if (!this.#gone) this.#child.kill("SIGKILL");
@@ -924,13 +936,19 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#killServer(): void {
-		this.#stopping = true;
+		this.#markStopping();
 		if (this.#gone) return;
 		try {
 			this.#child.kill();
 		} catch {
 			this.#serverExited(-1);
 		}
+	}
+
+	#markStopping(): void {
+		if (this.#stopping) return;
+		this.#stopping = true;
+		this.#stoppingSince = Date.now();
 	}
 }
 
@@ -950,6 +968,8 @@ function startLookup(client: ModuleClient): Lookup {
 }
 
 const DISCONNECTED = Symbol("disconnected");
+/** A limited acquire's wait ran out before its cwd lookup finished. */
+const EXPIRED = Symbol("expired");
 
 /**
  * Await an acquire's cwd lookup, failing as soon as its client disconnects:
@@ -1047,18 +1067,31 @@ async function acquireLimited(
 	client: ModuleClient,
 ): Promise<LspAcquireResult> {
 	const seq = nextWaiterSeq++;
+	const startedAt = Date.now();
+	const waitMs = server.waitMs ?? DEFAULT_QUEUE_WAIT_MS;
 	const lookup = startLookup(client);
 	const previous = arrivals;
 	const dir = canonicalDir(server.cwd);
-	// Later callers pass this one once its lookup is done or its client disconnected,
-	// never before an earlier caller still looking up.
-	arrivals = previous.then(() => Promise.race([dir, lookup.disconnected.promise]));
-	const scope = projectScope(
-		await lookupWhileConnected(
-			lookup,
-			previous.then(() => dir),
-		),
-	);
+	// The caller's wait covers the cwd lookup too: a stalled lookup (a dead mount)
+	// fails this acquire within its budget instead of holding every later caller.
+	const expired = Promise.withResolvers<typeof EXPIRED>();
+	const deadline = setTimeout(() => expired.resolve(EXPIRED), waitMs);
+	// Later callers pass this one once its lookup is done, its client disconnected or
+	// its wait ran out, never before an earlier caller still looking up.
+	arrivals = previous.then(() => Promise.race([dir, lookup.disconnected.promise, expired.promise]));
+	let looked: string | typeof EXPIRED;
+	try {
+		looked = await lookupWhileConnected(lookup, Promise.race([previous.then(() => dir), expired.promise]));
+	} finally {
+		clearTimeout(deadline);
+	}
+	if (looked === EXPIRED) {
+		const waitedSeconds = Number(((Date.now() - startedAt) / 1_000).toFixed(1));
+		throw new Error(
+			`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}: The working directory lookup for ${server.cwd} did not finish; waited ${waitedSeconds} s. Try again or pass a larger timeout.`,
+		);
+	}
+	const scope = projectScope(looked);
 	const identity = muxServerKey(server);
 	const { promise, resolve, reject } = Promise.withResolvers<LspAcquireResult>();
 	const waiter: QueueWaiter = {
@@ -1070,7 +1103,7 @@ async function acquireLimited(
 		limit,
 		idleDetachMs: server.idleDetachMs ?? IDLE_DETACH_MS,
 		client,
-		enqueuedAt: Date.now(),
+		enqueuedAt: startedAt,
 		waited: false,
 		resolve,
 		reject,
@@ -1080,7 +1113,7 @@ async function acquireLimited(
 	pumpQueue();
 	if (waiters.includes(waiter)) {
 		waiter.waited = true;
-		const waitMs = server.waitMs ?? DEFAULT_QUEUE_WAIT_MS;
+		const remainingMs = Math.max(0, waitMs - (Date.now() - startedAt));
 		waiter.timer = setTimeout(() => {
 			const waitedSeconds = Number(((Date.now() - waiter.enqueuedAt) / 1_000).toFixed(1));
 			settleWaiter(
@@ -1090,7 +1123,7 @@ async function acquireLimited(
 					`${LSP_SERVER_QUEUE_TIMEOUT_ERROR}: All ${limit} language servers are in use; waited ${waitedSeconds} s. Try again or pass a larger timeout.`,
 				),
 			);
-		}, waitMs);
+		}, remainingMs);
 	}
 	return promise;
 }
@@ -1136,9 +1169,10 @@ function pumpQueue(): void {
 	try {
 		do {
 			pumpAgain = false;
-			// A server already on its way out frees a slot for the waiter at the head.
+			// A server already on its way out frees a slot for the waiter at the head,
+			// unless it has outlived its kill grace: then free another rather than wait forever.
 			let freeing = false;
-			for (const unit of liveUnits.values()) if (unit.stopping) freeing = true;
+			for (const unit of liveUnits.values()) if (unit.freeing) freeing = true;
 			for (const waiter of [...waiters]) {
 				if (!waiters.includes(waiter)) continue;
 				const granted = grantSlot(waiter) ?? (freeing ? undefined : freeSlot(waiter));
