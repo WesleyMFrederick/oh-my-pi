@@ -31,16 +31,18 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 	const destination = modelCallRecordsPath(destinationSessionFile);
 	if (!source || !destination || path.resolve(source) === path.resolve(destination)) return;
 	const key = path.resolve(destination);
-	const copyOne = async (from: string, to: string): Promise<void> => {
+	const copyOne = async (from: string, to: string): Promise<"copied" | "skipped" | "failed"> => {
 		try {
 			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+			return "copied";
 		} catch (error) {
-			if (isEnoent(error) || isEexist(error)) return;
+			if (isEnoent(error) || isEexist(error)) return "skipped";
 			logger.warn("Failed to copy model-call records", {
 				source: from,
 				destination: to,
 				error: String(error),
 			});
+			return "failed";
 		}
 	};
 	const copy = (async () => {
@@ -50,9 +52,20 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 			logger.warn("Failed to copy model-call records", { source, destination, error: String(error) });
 			return;
 		}
-		// Pieces first: a copied row must never reference a piece the copy lacks.
-		await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination));
-		await copyOne(source, destination);
+		// Log first: pieces only grow and reach disk before the rows that reference them, so a
+		// later pieces snapshot holds every piece the earlier log snapshot references.
+		const log = await copyOne(source, destination);
+		const pieces = await copyOne(modelCallPiecesPath(source), modelCallPiecesPath(destination));
+		if (pieces !== "failed" || log !== "copied") return;
+		// Rows without their pieces are unreadable; drop the log this call created.
+		try {
+			await fs.promises.rm(destination, { force: true });
+		} catch (error) {
+			logger.warn("Failed to remove model-call records copied without pieces", {
+				destination,
+				error: String(error),
+			});
+		}
 	})();
 	pendingCopies.set(key, copy);
 	await copy;

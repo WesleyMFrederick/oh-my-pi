@@ -4,7 +4,8 @@
  * `omp:model-call` custom entries that never reach the LLM context, and never writes a late
  * call's records into a different session.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,12 +15,18 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
 import {
+	copyModelCallRecords,
 	createModelCallJournalStream,
 	type ModelCallJournalData,
 	modelCallRecordsPath,
 	resolveModelCallEntries,
 } from "@oh-my-pi/pi-coding-agent/session/model-call-journal";
-import { modelCallPiecesPath } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
+import {
+	appendModelCallRecord,
+	type ModelCallPieceMissingError,
+	modelCallPiecesPath,
+	readModelCallLog,
+} from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
@@ -30,6 +37,7 @@ beforeEach(async () => {
 	dir = await fs.mkdtemp(path.join(os.tmpdir(), "model-call-journal-"));
 });
 afterEach(async () => {
+	mock.restore();
 	await Promise.all(managers.splice(0).map(manager => manager.close()));
 	await fs.rm(dir, { recursive: true, force: true });
 });
@@ -400,6 +408,56 @@ describe("createModelCallJournalStream", () => {
 		).toEqual(["missing", "missing", "missing"]);
 		expect(resolved.at(-1)).toBe(entries.at(-1));
 		expect(entries[0]?.type === "custom" && entries[0].data).not.toHaveProperty("unavailable");
+	});
+
+	it("a fork copy keeps every copied row readable when the source grows mid-copy", async () => {
+		const sourceLog = modelCallRecordsPath(path.join(dir, "source.jsonl"))!;
+		const destination = path.join(dir, "destination.jsonl");
+		const copied = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of copied) await appendModelCallRecord(sourceLog, row);
+		const late = JSON.stringify({ version: 2, key: "late", context: { messages: ["late".repeat(200)] } });
+		const copyFile = nodeFs.promises.copyFile;
+		let grown = false;
+		// The session keeps journaling between the two file copies.
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			await copyFile(from, to, mode);
+			if (grown) return;
+			grown = true;
+			await appendModelCallRecord(sourceLog, late);
+		});
+
+		await copyModelCallRecords(path.join(dir, "source.jsonl"), destination);
+
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(modelCallRecordsPath(destination)!, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(lines).toEqual(copied);
+		expect(errors).toEqual([]);
+	});
+
+	it("a failed pieces copy leaves no copied log", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		await appendModelCallRecord(
+			modelCallRecordsPath(source)!,
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+		);
+		const destinationLog = modelCallRecordsPath(destination)!;
+		const copyFile = nodeFs.promises.copyFile;
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			if (String(to) === modelCallPiecesPath(destinationLog)) {
+				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			}
+			await copyFile(from, to, mode);
+		});
+
+		await copyModelCallRecords(source, destination);
+
+		expect(await Bun.file(destinationLog).exists()).toBe(false);
 	});
 
 	it("embeds resolved model-call bodies in standalone HTML exports", async () => {
