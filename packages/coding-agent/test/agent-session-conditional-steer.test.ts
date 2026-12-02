@@ -8,8 +8,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { ASYNC_INLINE_RESULT_MAX_CHARS } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
+import { MODEL_MENTION_ENTRY_TYPE } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -294,6 +296,74 @@ describe("AgentSession conditional steer (onlyWhileAwaitingBackgroundWork)", () 
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(1);
 		expect(modelSaw("image conditional")).toBe(false);
+	});
+
+	it("registers no ^model mention when a steer is refused after image preparation", async () => {
+		// Mention expansion records each new mention (a journal entry and a delegate agent);
+		// a refused conditional steer must leave neither behind.
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected built-in anthropic model to exist");
+		vi.spyOn(sharedModelRegistry, "getAvailable").mockReturnValue([model]);
+		const normalizationStarted = Promise.withResolvers<void>();
+		const normalizationRelease = Promise.withResolvers<void>();
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (!images?.length) return images;
+			normalizationStarted.resolve();
+			await normalizationRelease.promise;
+			return images;
+		});
+		const job = await pauseAwaitingJob();
+
+		const steering = session.steer("delegate to ^anthropic/claude-sonnet-4-5", [IMAGE], CONDITIONAL);
+		await withTimeout(normalizationStarted.promise, 5_000, "Image normalization never started");
+		job.resolve();
+		await withTimeout(modelStarted.promise, 5_000, "The job's wake loop never called the model");
+		normalizationRelease.resolve();
+
+		expect(await steering).toBe(false);
+		expect(session.modelMentions).toEqual([]);
+		expect(
+			session.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom" && entry.customType === MODEL_MENTION_ENTRY_TYPE),
+		).toEqual([]);
+
+		// Once admitted, a conditional steer still expands and records its mention.
+		modelRelease.resolve();
+		await session.waitForIdle();
+		await pauseAwaitingJob();
+		expect(await session.steer("delegate to ^anthropic/claude-sonnet-4-5", undefined, CONDITIONAL)).toBe(true);
+		expect(session.modelMentions.map(mention => mention.agent)).toEqual(["m1"]);
+		await session.waitForIdle();
+		expect(modelSaw("delegate to")).toBe(true);
+		expect(modelSaw("^anthropic/claude-sonnet-4-5")).toBe(false);
+	});
+
+	it("skips the vision description once the caller's request is no longer valid", async () => {
+		// Seam: hold normalization, invalidate the request (e.g. the RPC session was replaced),
+		// then release. The description step saves the image under the current session's
+		// folder and may call a vision model, so a superseded steer must not reach it.
+		const normalizationStarted = Promise.withResolvers<void>();
+		const normalizationRelease = Promise.withResolvers<void>();
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (!images?.length) return images;
+			normalizationStarted.resolve();
+			await normalizationRelease.promise;
+			return images;
+		});
+		vi.spyOn(imageVisionFallback, "shouldDescribeImagesForTextModel").mockReturnValue(true);
+		const describe = vi.spyOn(imageVisionFallback, "describeAttachedImagesForTextModel").mockResolvedValue([]);
+		await pauseAwaitingJob();
+		let valid = true;
+
+		const steering = session.steer("superseded image", [IMAGE], { ...CONDITIONAL, isStillValid: () => valid });
+		await withTimeout(normalizationStarted.promise, 5_000, "Image normalization never started");
+		valid = false;
+		normalizationRelease.resolve();
+
+		expect(await steering).toBe(false);
+		expect(describe).not.toHaveBeenCalled();
+		expect(queuedSteering("superseded image")).toEqual([]);
 	});
 
 	it("refuses on an idle session with no run, starting nothing", async () => {

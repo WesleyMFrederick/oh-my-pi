@@ -10476,11 +10476,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#throwIfExtensionCommand(text);
 		}
 
-		const queued = this.#expandQueuedMentions(
-			expandPromptTemplate(text, [...this.#promptTemplates]),
-			"steer",
-			options?.attribution,
-		);
+		// A conditional steer expands `^model` mentions only once admitted: expansion records
+		// each new mention (journal entry + delegate agent), which a refusal must not leave behind.
+		const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
+		const queued = conditional
+			? { text: templated, prependMessages: [] }
+			: this.#expandQueuedMentions(templated, "steer", options?.attribution);
 		// Stamp before image preprocessing so a queued image steer measures from
 		// the operator's submission, not after the vision-model description.
 		const submittedAt = Date.now();
@@ -10491,6 +10492,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 			requireAwaitingBackgroundWork: conditional,
+			expandMentionsOnAdmission: conditional,
 			isStillValid: options?.isStillValid,
 		});
 	}
@@ -10766,6 +10768,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requireAwaitingBackgroundWork?: boolean;
 			/** Caller's {@link SteerOptions.isStillValid}: re-checked synchronously after every await; `false` queues nothing. */
 			isStillValid?: () => boolean;
+			/** Expand `^model` mentions in `text` only after every admission check passes. */
+			expandMentionsOnAdmission?: boolean;
 			/**
 			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
 			 * history rewrite) bumps it; if that lands while images are being prepared, the
@@ -10778,7 +10782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const timestamp = options?.timestamp;
 		const rawText = options?.rawText ?? text;
 		const preprocessed = options?.preprocessed;
-		const prependMessages = options?.prependMessages ?? [];
+		let prependMessages = options?.prependMessages ?? [];
 		// Captured before any await below so the aside branch can detect a
 		// newSession()/switchSession() that completed while normalization/vision
 		// description was in flight and drop a record that would otherwise land in a
@@ -10797,6 +10801,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// vision-model request for the same attachment.
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(images, timestamp ?? Date.now());
 		const normalizedImages = preprocessed ? preprocessed.images : await this.#normalizeImagesForModel(images);
+		// The caller's request was superseded during normalization: skip the description,
+		// which saves the image under the current session and may call a vision model.
+		if (options?.isStillValid && !options.isStillValid()) return false;
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
@@ -10834,6 +10841,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.requireAwaitingBackgroundWork) {
 			if (!this.#awaitingOnlyBackgroundWork()) return false;
 			this.#advisors.autoResumeSuppressed = false;
+		}
+		if (options?.expandMentionsOnAdmission) {
+			const expanded = this.#expandQueuedMentions(text, mode, attribution);
+			content[0] = { type: "text", text: expanded.text };
+			prependMessages = [...expanded.prependMessages, ...prependMessages];
 		}
 		if (mode === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return false;
