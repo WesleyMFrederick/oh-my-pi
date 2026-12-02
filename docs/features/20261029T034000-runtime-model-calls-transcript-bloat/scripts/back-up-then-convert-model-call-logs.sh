@@ -10,6 +10,13 @@
 # bytes and the same rows: a late writer's rows show up as a difference. A mismatch stops the run and
 # becomes the first line of report.txt.
 #
+# report.txt holds only this invocation's results. The run has two steps (finish whatever an earlier
+# run left in staging, then convert the new list); each step first renames any report.txt to
+# report.txt.prev (replacing an older one) and exits 1 if it cannot. A step that writes a report puts
+# in it its own result plus the results this invocation's earlier step wrote, never a report from an
+# earlier invocation. When a STOP cannot be written to report.txt, it goes to stderr and no
+# report.txt exists. A run with nothing to report leaves no report.txt.
+#
 # usage: back-up-then-convert-model-call-logs.sh --sessions-list FILE --work-dir DIR
 #          [--sessions-root DIR] [--remote HOST] [--remote-root PATH]
 #   --sessions-list  one root transcript path (<sessions-root>/<workspace>/<name>.jsonl) per line
@@ -28,7 +35,8 @@
 # row for their current SHA-256 are not copied again. Remote copies are named <rel>.<sha256>.zst, so
 # nothing overwrites an earlier copy.
 # A STOP from the count check (after gc) is sticky: every rerun stops again until someone checks the
-# logs named in run.log by hand and then deletes verdict.txt, pending.tsv and gc-failed.txt. A STOP before gc
+# logs named in run.log by hand and then deletes verdict.txt, pending.tsv and gc-failed.txt (and
+# gc-running, if present). A STOP before gc
 # ("nothing converted") is not sticky: no bytes were converted, so a rerun simply retries.
 # A path recreated while its session was staged (a live omp process writing a model call can recreate
 # the session folder) is never replaced: the move back leaves that item (and its session's transcript)
@@ -41,8 +49,9 @@
 # Not detected: a writer that appends only a bare newline to a log whose last row has none (omp can do
 # this when it ends an unterminated log before its next row). Rows are unchanged, so nothing is lost:
 # the bytes gc converted are the remote copy plus that newline.
-# exit 0 = done; 1 = usage or environment error, or another run holds the lock; 3 = STOP (count
-# check failed, or a staged file could not be backed up).
+# exit 0 = done; 1 = usage or environment error, another run holds the lock, or report.txt could not
+# be retired or a pass could not be written to it; 3 = STOP (count check failed, or a staged file could
+# not be backed up).
 set -u
 
 LIST= WORK= SESSIONS=$HOME/.omp/agent/sessions REMOTE=macmini REMOTE_ROOT=omp-model-call-originals
@@ -79,12 +88,17 @@ REPORT=$WORK/report.txt
 PENDING=$WORK/pending.tsv  # <rel> <sha256 before the first gc> <rows sha256 before the first gc>
 VERDICT=$WORK/verdict.txt # the count check's result: written before the move back; kept after a STOP
 GCFAIL=$WORK/gc-failed.txt # first nonzero gc exit and its stderr, kept until a person clears it
+GCRUN=$WORK/gc-running     # exists from just before gc starts until its exit status is recorded
 mkdir -p "$STAGE/sessions"
 touch "$MAN" "$SKIPPED"
 # Staging must be a rename, never a copy: a half-copied session would look like a gc change.
 [ "$(stat -f %d "$STAGE/sessions")" = "$(stat -f %d "$SESSIONS")" ] || { echo "work dir and sessions root are on different filesystems" >&2; exit 1; }
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/back-up-then-convert.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
+# Results this invocation has written to report.txt. It lives in $TMP, which is new for each
+# invocation and removed at exit, so no earlier invocation's report can ever be carried forward.
+RUNRES=$TMP/run-results
+: > "$RUNRES" || { echo "cannot write $RUNRES" >&2; exit 1; }
 # Every remote call is either `remote_put` (stdin from a file) or `remote` (stdin closed), so no ssh
 # call can read a loop's input. Loops also read from fds 3 and 4, never stdin.
 SSH=(${BACKFILL_SSH:-ssh} -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto
@@ -135,9 +149,10 @@ back_up() {
 # Skips only what gc skips: files inside a gc scratch folder (.model-calls-backfill-*) that holds gc's
 # owner marker (.omp-backfill-owner). A killed gc leaves one, the next gc sweeps it, and its files are
 # rewrites, not originals. A folder with that name but no marker is listed like any other, because gc
-# converts the logs in it. Fails when find fails, so a partial listing is never trusted.
+# converts the logs in it. Fails when find fails or any write to <out> fails or comes up short, so a
+# partial listing is never trusted.
 list_files() {
-	local f d owned=()
+	local f d kept=0 owned=()
 	find "$1" -type f -name .omp-backfill-owner -print0 > "$2.owners" || return 1
 	while IFS= read -r -d '' f <&4; do
 		d=${f%/*}
@@ -145,30 +160,44 @@ list_files() {
 	done 4< "$2.owners"
 	rm -f "$2.owners"
 	find "$1" \( -name model-calls.ndjson -o -name model-calls.pieces \) -print0 > "$2.all" || return 1
-	: > "$2"
+	: > "$2" || return 1
 	while IFS= read -r -d '' f <&4; do
 		for d in ${owned[@]+"${owned[@]}"}; do
 			case $f in "$d"*) continue 2 ;; esac
 		done
-		printf '%s\0' "$f" >> "$2"
+		printf '%s\0' "$f" >> "$2" || return 1
+		kept=$((kept + 1))
 	done 4< "$2.all"
 	rm -f "$2.all"
+	# Count the entries back: a full disk can lose bytes without every write reporting it.
+	[ "$(tr -cd '\0' < "$2" | wc -c | tr -d ' ')" = "$kept" ] || return 1
+	return 0
 }
 
-# stop_report <message>: make <message> the first line of report.txt (once), then exit 3. When
-# report.txt cannot be rewritten (a full disk, say), the old report moves to report.txt.stale so an
-# earlier result never reads as this run's, and the STOP goes to stderr. Any saved STOP stays in
-# verdict.txt either way.
+# retire_report: rename any report.txt to report.txt.prev (replacing an older .prev only when it is a
+# regular file), then make sure no report.txt is left. Runs before anything in a step can convert or
+# STOP, so a report from an earlier step or invocation never reads as this step's.
+retire_report() {
+	if [ -e "$REPORT" ]; then
+		{ [ ! -e "$REPORT.prev" ] || [ -f "$REPORT.prev" ]; } && mv -f "$REPORT" "$REPORT.prev" ||
+			die "could not retire the previous report.txt; nothing done in this step"
+	fi
+	[ ! -e "$REPORT" ] || die "could not retire the previous report.txt; nothing done in this step"
+}
+
+# write_report <file>: publish <file> as report.txt (retire_report already moved any old one away).
+write_report() {
+	cat "$1" > "$REPORT.part" && mv "$REPORT.part" "$REPORT" && return 0
+	rm -f "$REPORT.part" 2> /dev/null
+	return 1
+}
+
+# stop_report <message>: write report.txt with <message> as its first line, followed by the results
+# this invocation's earlier step wrote, then exit 3. When report.txt cannot be written (a full disk,
+# say), the STOP goes to stderr. Any saved STOP stays in verdict.txt either way.
 stop_report() {
-	if [ "$(head -1 "$REPORT" 2>/dev/null)" != "STOP: $1" ]; then
-		if ! (
-			echo "STOP: $1" || exit 1
-			if [ -f "$REPORT" ]; then cat "$REPORT" || exit 1; fi
-		) > "$REPORT.part" || ! mv "$REPORT.part" "$REPORT"; then
-			rm -f "$REPORT.part"
-			[ ! -e "$REPORT" ] || mv -f "$REPORT" "$REPORT.stale" || rm -f "$REPORT"
-			echo "STOP: $1 (report.txt could not be written; any earlier report is now report.txt.stale)" >&2
-		fi
+	if ! { { echo "STOP: $1" && cat "$RUNRES"; } > "$TMP/report" && write_report "$TMP/report"; }; then
+		printf 'STOP: %s\n%s\n' "$1" "report.txt could not be written; no report from this step exists (the previous one, if any, is report.txt.prev)" >&2
 	fi
 	log "STOP: $1"
 	exit 3
@@ -177,15 +206,15 @@ stop_report() {
 # finish_verdict: act on the count check's result, recorded in VERDICT before the move back.
 # A STOP keeps VERDICT and PENDING, so every rerun stops again until a person clears them. Only one
 # complete pass line (newline included) counts as a pass; anything else (an empty or cut-off file) is
-# a STOP. VERDICT and PENDING go only after the pass is safely in report.txt.
+# a STOP. A pass goes into report.txt after this invocation's earlier results; VERDICT and PENDING go
+# only after that report is written.
 finish_verdict() {
 	local v pass='^count check passed: [0-9]+ logs converted, [0-9]+ with a verified copy and the same rows \(this gc changed [0-9]+, reported [0-9]+\)$'
 	v=$(cat "$VERDICT")
 	if [ "$(wc -l < "$VERDICT" | tr -d ' ')" = 1 ] && [[ $v =~ $pass ]]; then
-		(
-			if [ -f "$REPORT" ]; then cat "$REPORT" || exit 1; fi
-			echo "$v"
-		) > "$REPORT.part" && mv "$REPORT.part" "$REPORT" || die "could not write report.txt; verdict.txt, pending.tsv and gc-failed.txt kept"
+		{ cat "$RUNRES" && echo "$v"; } > "$TMP/report" && write_report "$TMP/report" ||
+			die "could not write report.txt; verdict.txt, pending.tsv and gc-failed.txt were not removed"
+		mv "$TMP/report" "$RUNRES" || die "could not record this run's results; verdict.txt, pending.tsv and gc-failed.txt were not removed"
 		rm -f "$PENDING" "$VERDICT" "$GCFAIL"
 		log "$v"
 	elif [[ $v == "STOP: "* ]]; then
@@ -202,9 +231,12 @@ row_hashes() { nice -n 10 bun "$HERE/hash-model-call-rows.ts" < "$1" > "$2"; }
 # interruption at any point: PENDING keeps the bytes and rows each log had before its first gc, and
 # VERDICT holds the count check's result from before the move back until it is acted on.
 convert_and_return() {
+	retire_report
 	if [ -z "$(ls -A "$STAGE/sessions")" ]; then
 		if [ -e "$VERDICT" ]; then finish_verdict; return 0; fi
 		[ -e "$PENDING" ] && stop_report "staging is empty but pending.tsv has no recorded count check; check by hand"
+		# Nothing to do in this step: put back this invocation's earlier results, if any.
+		[ ! -s "$RUNRES" ] || write_report "$RUNRES" || die "could not rewrite report.txt with this run's earlier results (they are in report.txt.prev)"
 		return 0
 	fi
 	if [ -e "$VERDICT" ]; then
@@ -218,8 +250,8 @@ convert_and_return() {
 
 # Steps 1-3 for everything staged; ends by writing VERDICT.
 check_and_convert() {
-	local f rel s r psha prows changed_now=0 changed_total=0 uncopied=0 rows_differ=0 gc_converted gc_status
-	list_files "$STAGE/sessions" "$TMP/staged" || stop_report "could not list the staged files"
+	local f rel s r psha prows changed_now=0 changed_total=0 uncopied=0 rows_differ=0 nlogs=0 gc_converted gc_status
+	list_files "$STAGE/sessions" "$TMP/staged" || stop_report "could not list the staged files; nothing converted"
 
 	# 1. Every staged log and pieces file needs a verified copy of its current bytes before gc runs.
 	#    After an interrupted gc this backs up the new pieces file that sits beside a not-yet-swapped log.
@@ -232,24 +264,36 @@ check_and_convert() {
 	done 4< "$TMP/staged"
 
 	# 2. Each log's rows (omp's reader), then its bytes, right before this gc. The bytes must still have
-	#    a verified copy; a log that changed meanwhile stops the run before anything is converted.
-	: > "$TMP/logs"
+	#    a verified copy; a log that changed meanwhile stops the run before anything is converted. Every
+	#    list written here is counted back, so a full disk cannot drop a log from the checks.
+	: > "$TMP/logs" || stop_report "could not write the staged log list; nothing converted"
 	while IFS= read -r -d '' f <&4; do
-		[ "$(basename "$f")" = model-calls.ndjson ] && printf '%s\0' "$f" >> "$TMP/logs"
+		[ "$(basename "$f")" = model-calls.ndjson ] || continue
+		printf '%s\0' "$f" >> "$TMP/logs" || stop_report "could not write the staged log list; nothing converted"
+		nlogs=$((nlogs + 1))
 	done 4< "$TMP/staged"
+	[ "$(tr -cd '\0' < "$TMP/logs" | wc -c | tr -d ' ')" = "$nlogs" ] || stop_report "the staged log list is short of $nlogs entries; nothing converted"
 	row_hashes "$TMP/logs" "$TMP/rows" || stop_report "could not hash the staged logs' rows; nothing converted"
-	: > "$TMP/before"
+	[ "$(wc -l < "$TMP/rows" | tr -d ' ')" = "$nlogs" ] || stop_report "row hashes cover fewer or more than the $nlogs staged logs; nothing converted"
+	: > "$TMP/before" || stop_report "could not write the pre-gc hashes; nothing converted"
 	while IFS=$'\t' read -r r f <&4; do
 		rel=${f#"$STAGE/sessions/"}
 		[ "$r" != unreadable ] || stop_report "omp cannot read staged log $rel; nothing converted"
 		s=$(sha < "$f")
 		has_copy "$rel" "$s" || stop_report "staged log $rel changed after its copy was checked; nothing converted"
-		printf '%s\t%s\t%s\n' "$rel" "$s" "$r" >> "$TMP/before"
+		printf '%s\t%s\t%s\n' "$rel" "$s" "$r" >> "$TMP/before" || stop_report "could not write the pre-gc hashes; nothing converted"
 	done 4< "$TMP/rows"
+	[ "$(wc -l < "$TMP/before" | tr -d ' ')" = "$nlogs" ] || stop_report "the pre-gc hashes are short of $nlogs logs; nothing converted"
 	if [ ! -s "$PENDING" ]; then
 		cp "$TMP/before" "$PENDING.part" && mv "$PENDING.part" "$PENDING" || die "could not write pending.tsv"
 	fi
 
+	# A gc whose exit status was never recorded (the run was killed, or the write failed, after gc
+	# started) counts as failed, so the STOP is sticky even when this rerun's gc succeeds.
+	if [ -e "$GCRUN" ] && [ ! -s "$GCFAIL" ]; then
+		printf 'unknown\n- an earlier gc ended without its exit status being recorded\n' > "$GCFAIL.part" && mv "$GCFAIL.part" "$GCFAIL" || die "could not record the unrecorded gc"
+	fi
+	: > "$GCRUN" || die "could not mark gc as running"
 	log "gc start"
 	(cd "$HOME" && nice -n 10 omp gc --model-calls --apply --json --agent-dir "$STAGE" > "$WORK/gc.json" 2> "$WORK/gc.err")
 	gc_status=$?
@@ -258,6 +302,7 @@ check_and_convert() {
 	if [ "$gc_status" != 0 ] && [ ! -s "$GCFAIL" ]; then
 		{ echo "$gc_status"; cat "$WORK/gc.err"; } > "$GCFAIL.part" && mv "$GCFAIL.part" "$GCFAIL" || die "could not record the gc failure"
 	fi
+	rm -f "$GCRUN" || die "could not clear gc-running"
 	[ -s "$GCFAIL" ] && gc_status=$(head -1 "$GCFAIL")
 	gc_converted=$(jq -r '.modelCalls.converted // "unknown"' "$WORK/gc.json" 2>/dev/null || echo unknown)
 	log "gc done: exit $gc_status, converted $gc_converted"

@@ -73,12 +73,20 @@ A seventh fresh review of that commit (4a013ac) returned FAIL with five blockers
 - **Lost gc failure:** a crash after a failed gc but before `verdict.txt` let the rerun's gc overwrite the failure and pass. The first nonzero gc exit now goes to `gc-failed.txt` right away and every later verdict reads it (case o).
 - **Recreated folder:** a live omp process can recreate a staged session's folder; the move back then failed on every rerun before the saved verdict reached the report. Now the colliding item and its session's transcript stay staged, `collisions.tsv` lists them, and the run stops with the count check in the STOP line. Every rerun stops again until a person merges by hand and empties staging; then the saved verdict is acted on (case p).
 - **Dot-prefixed workspaces:** the move back missed them, and the run could pass with a session left in staging. It now includes them and fails if anything is still staged. gc does not scan these folders, so their logs come back unconverted (case q).
-- **Report not written:** if a STOP could not rewrite `report.txt` (a full disk), an earlier pass could still head it. Now the old report moves to `report.txt.stale` and the STOP goes to stderr (case r).
+- **Report not written:** if a STOP could not rewrite `report.txt` (a full disk), an earlier pass could still head it. v7 moved the old report to `report.txt.stale`; the eighth review showed that move was not checked (see below).
 - **Tabs in paths (should-fix):** a tab split a record in the tab-separated files. A session with a tab or newline in any path is now skipped untouched (case s).
+
+An eighth fresh review of v7 (2bc397c) found three more blockers before a daemon restart cut it off; v8 fixes all three:
+
+- **gc exit never recorded:** a run killed after gc exited nonzero but before `gc-failed.txt` was written still lost the failure. A `gc-running` marker is now written before gc and cleared only after its exit is recorded; a rerun that finds it records the earlier gc as failed with status `unknown`, a sticky STOP (case t).
+- **Unchecked list writes:** a failed write while listing the staged files (a full disk) handed the backup guard a short list, while gc still converted the files left off it. Every list a pre-gc guard reads now checks each write and its entry count, and stops before gc on any failure (case u).
+- **Unchecked report move:** with an unwritable work dir the `.stale` move failed silently, yet stderr claimed it had happened. Now every step (one run can hold two: the staged leftovers, then the new list) first renames the old report to `report.txt.prev` and stops with exit 1 if it cannot. So any `report.txt` present was written by this run. A STOP that cannot be written goes to stderr saying no report from this step exists (cases r, v, w).
+
+Why six earlier rounds missed these: each brief asked the reviewer to verify the previous fixes on the diff. None asked it to compare the wrapper's skip rules with gc's code, to kill the run between every two writes, or to make the work dir full or unwritable.
 
 ## Rehearsal (`scripts/rehearse-back-up-failures.sh`)
 
-The final rehearsal (v7) copied two small idle sessions (64 KB each) into `/tmp/w1046-rehearsal` and ran 19 cases, 85 checks: all passed. Wall time was 40 s and peak memory 181 MB; memory pressure stayed at 1. The real sessions were untouched (SHA-256 checked before and after). The row-hash script imports omp's reader by relative path, so the rehearsal runs from the repo's `scripts` folder or a copy at the same depth whose `packages` links to the repo's.
+The final rehearsal (v8) copied two small idle sessions (64 KB each) into `/tmp/w1046-rehearsal` and ran 23 cases, 103 checks: all passed. Wall time was 50 s and peak memory 189 MB; memory pressure stayed at 1. The real sessions were untouched (SHA-256 checked before and after). The row-hash script imports omp's reader by relative path, so the rehearsal runs from the repo's `scripts` folder or a copy at the same depth whose `packages` links to the repo's.
 
 | Case | How it was caused | Result |
 | --- | --- | --- |
@@ -99,8 +107,12 @@ The final rehearsal (v7) copied two small idle sessions (64 KB each) into `/tmp/
 | o. gc fails, killed before the verdict | a scratch copy makes gc exit 1, then exits 9 right after recording it; the real wrapper rerun | killed run left `gc-failed.txt` and no verdict. Rerun: its own gc succeeded, yet exit 3 with `STOP: gc exited 1`; both sessions moved back |
 | p. folder recreated while staged | a scratch copy recreates session 1's folder just before gc | exit 3, `STOP: 2 staged items not moved back … Count check: count check passed: 2 logs converted …`; session 2 back; session 1's folder and transcript kept staged. Rerun: exit 3 again, no second gc. After the hand merge (removing the empty folder): exit 0, session 1 back and converted, pass published |
 | q. dot-prefixed workspace | both sessions moved into `.dot<workspace>/` | exit 0, count check passed 0 = 0 (gc does not scan these folders); both back, staging empty |
-| r. report cannot be rewritten | as m, with an earlier pass in `report.txt` and `report.txt.part` made a folder | exit 3; the earlier pass moved to `report.txt.stale`; STOP on stderr; `verdict.txt` kept |
+| r. report cannot be rewritten | as m, with an earlier pass in `report.txt` and `report.txt.part` made a folder | exit 3; no `report.txt`; the earlier pass in `report.txt.prev`; STOP on stderr says no report from this step exists; `verdict.txt` kept |
 | s. tab in a log path | a log copy at `<session 1>/a<TAB>b/model-calls.ndjson` | session 1 skipped untouched ("a file path has a tab or newline"); session 2 converted; count check passed 1 = 1; exit 0 |
+| t. gc fails, killed before its exit is recorded | a scratch copy makes gc exit 1 and exits 9 on the next line; the real wrapper rerun | killed run left `gc-running` and no `gc-failed.txt`. Rerun: its own gc succeeded, yet exit 3 with `STOP: gc exited unknown`; both sessions moved back |
+| u. staged-file list write fails | a scratch copy fails the write of the 2nd staged entry | exit 3, STOP "nothing converted", gc never ran, no pieces file anywhere, both logs staged with unchanged bytes. Rerun: exit 0, both converted and back |
+| v. old report cannot be retired | `report.txt.prev` made a folder, an earlier pass in `report.txt` | exit 1 ("could not retire"); nothing staged, no pieces file; `report.txt` byte-identical |
+| w. two steps, the second cannot report | session 1 left in staging, session 2 on the new list; a scratch copy makes `report.txt.part` a folder and gc fail after the first step | exit 3; no `report.txt`; gc ran twice; the first step's pass in `report.txt.prev`; STOP on stderr |
 
 Bugs found by the rehearsals and fixed before the final runs:
 
@@ -108,3 +120,24 @@ Bugs found by the rehearsals and fixed before the final runs:
 - A `[ -f ] && cat` inside the STOP block suppressed `report.txt`.
 - The rehearsal itself had two bugs in case f: the moved-back sessions were too fresh for the rerun to take them, and `dirname` read a session path starting with `--` as an option.
 - The v5 rehearsal first ran from `/tmp/w1046-draft`, where the row-hash script's relative import of omp's reader did not resolve: every row hash failed, and the wrapper stopped safely with "could not hash the staged logs' rows; nothing converted".
+
+## Full run: scope, space and restore (measured 2026-12-02 06:50Z)
+
+**Scope correction.** My earlier "428 logs, 48.9 GB" was wrong. The frozen list (`~/w1046-full/chunks/000.txt`–`026.txt`, 27 files) names 428 *sessions*; 48.9 GB was only their root logs. With subagent logs they hold **1,564 logs, 86.6 GB** (measured by `stat` over every `model-calls.ndjson` under those sessions). The earlier "about 88 GB" (451 sessions, 1,614 logs, 88.5 GB) was the same filter a few hours earlier.
+
+| Step | Logs | GB | Source |
+|---|---|---|---|
+| Every model-call log under the sessions folder now | 5,356 | 246.6 | measured; the dry run's 5,266 / 247.7 GB is the same set earlier |
+| Already converted (a pieces file beside the log) | 125 | 3.6 | measured |
+| Excluded: session of a Paseo agent that is not archived, on the restore (hydration) list, or in a workspace of either; or changed in the last 24 h | 3,667 | 156.4 | remainder (246.6 − 3.6 − 86.6); at list time by root session: 187 by id, 365 by workspace, 20 recent, 33 converted |
+| **Eligible, frozen in the chunk files** | **1,564** | **86.6** | measured |
+
+The 156.4 GB of excluded logs stay unconverted after this run: they belong to live or restorable agents, which the USER may resume.
+
+**After the run (estimate):** the 12-log real run shrank its logs to about 4 % (1,555 MB → 63 MB, measured), so 86.6 GB → about 3–5 GB. **Remote need:** compressed copies were 3.0 % of the original bytes on the 50-log batch (1,845.6 MB → 56.3 MB, measured from the manifest), so about 2.6 GB; the Mac mini has 126 GB free (measured, `df`). At the measured 39 MB/s the run takes about 37 min; with chunk gates and pauses, 40–90 min (estimate).
+
+**Restore test:** each of the 23 logs copied before conversion was read back from the Mac mini, decompressed and hashed: 23 of 23 equal the pre-conversion SHA-256 (06:52Z). The 27 `copied-after-convert` copies hold rebuilt bytes and have no original to compare against.
+
+**Live sessions now:** of the 428 listed sessions, 0 changed in the last 24 h and 0 already have a pieces file (measured 06:51Z). The wrapper re-checks each session right before staging (open files with `lsof`, any change in 24 h) and skips it.
+
+**The 12-log real conversion's originals** (`~/w1046-real/backup`, 1.5 GB) are not on the Mac mini (searched by session id). Copying them is a compress-and-upload of 12 files, about 47 MB after compression (estimate at 3 %).

@@ -21,6 +21,11 @@
 #   q  both sessions sit in a dot-prefixed workspace folder
 #   r  as m, but report.txt holds an earlier pass and cannot be rewritten
 #   s  a log path inside session 1 holds a tab (session 1 skipped untouched, session 2 converted)
+#   t  gc exits nonzero and the run is killed before its exit status is recorded; the rerun's gc succeeds
+#   u  writing the staged-file list fails on its 2nd entry (as on a full disk): stop before gc, then a rerun
+#   v  report.txt.prev is a folder, so the earlier report.txt cannot be retired (exit 1, nothing done)
+#   w  two steps in one run (a session left in staging, then the new list); the second step STOPs and
+#      cannot write report.txt, so the first step's pass is only in report.txt.prev
 # The wrapper needs hash-model-call-rows.ts beside it, so run this from the repo scripts folder.
 #
 # usage: rehearse-back-up-failures.sh <scratch-dir> <transcript> <transcript>
@@ -268,8 +273,8 @@ printf 'count check passed: 2 logs converted' > "$SCRATCH/r/work/verdict.txt"
 echo 'count check passed: 9 logs converted, 9 with a verified copy and the same rows (this gc changed 9, reported 9)' > "$SCRATCH/r/work/report.txt"
 mkdir "$SCRATCH/r/work/report.txt.part" # writing report.txt.part fails
 code=$(run r env)
-[ "$code" = 3 ] && [ ! -e "$SCRATCH/r/work/report.txt" ] && grep -q '^count check passed: 9' "$SCRATCH/r/work/report.txt.stale" && pass "r: exit 3, the earlier pass moved to report.txt.stale" || bad "r: exit $code; report.txt: $(head -1 "$SCRATCH/r/work/report.txt" 2>&1)"
-grep -q '^STOP: verdict.txt holds no recognized result.*report.txt could not be written' "$SCRATCH/r/out.txt" && [ -f "$SCRATCH/r/work/verdict.txt" ] && pass "r: STOP on stderr, verdict.txt kept" || bad "r: stderr: $(cat "$SCRATCH/r/out.txt")"
+[ "$code" = 3 ] && [ ! -e "$SCRATCH/r/work/report.txt" ] && grep -q '^count check passed: 9' "$SCRATCH/r/work/report.txt.prev" && pass "r: exit 3, no report.txt, the earlier pass in report.txt.prev" || bad "r: exit $code; report.txt: $(head -1 "$SCRATCH/r/work/report.txt" 2>&1); prev: $(head -1 "$SCRATCH/r/work/report.txt.prev" 2>&1)"
+grep -q '^STOP: verdict.txt holds no recognized result' "$SCRATCH/r/out.txt" && grep -qF 'no report from this step exists' "$SCRATCH/r/out.txt" && [ -f "$SCRATCH/r/work/verdict.txt" ] && pass "r: STOP on stderr says no report from this step exists, verdict.txt kept" || bad "r: stderr: $(cat "$SCRATCH/r/out.txt")"
 
 echo "== s: a tab in a log path inside a session"
 setup s
@@ -305,6 +310,63 @@ unset WRAPPER
 code=$(run o env)
 [ "$code" = 3 ] && head -1 "$SCRATCH/o/work/report.txt" | grep -q '^STOP: gc exited 1' && pass "o: rerun's gc succeeded but the run still stops on the first gc's failure" || bad "o: rerun exit $code; $(head -1 "$SCRATCH/o/work/report.txt")"
 in_place o 1 && in_place o 2 && pass "o: both sessions moved back" || bad "o: sessions not back in place"
+
+echo "== t: gc fails and the run is killed before its exit status is recorded"
+setup t
+WRAPPER=$(patched t wrapper-gc-fails-killed-unrecorded.sh \
+	-e 's,2> "$WORK/gc.err")$,2> "$WORK/gc.err"; false) # gc fails for case t,' \
+	-e 's,^	gc_status=$?$,	gc_status=$?; exit 9 # killed for case t,')
+[ "$(grep -c 'for case t' "$WRAPPER")" = 2 ] && pass "t: gc failure and kill point set in the scratch copy" || bad "t: scratch copy not patched"
+code=$(run t env)
+unset WRAPPER
+[ "$code" = 9 ] && [ ! -e "$SCRATCH/t/work/gc-failed.txt" ] && [ -e "$SCRATCH/t/work/gc-running" ] && pass "t: killed before gc-failed.txt, gc-running left behind" || bad "t: exit $code; gc-failed: $(cat "$SCRATCH/t/work/gc-failed.txt" 2>&1); gc-running: $(ls "$SCRATCH/t/work/gc-running" 2>&1)"
+code=$(run t env)
+[ "$code" = 3 ] && head -1 "$SCRATCH/t/work/verdict.txt" | grep -q '^STOP: gc exited unknown' && pass "t: rerun's gc succeeded but the run still stops on the unrecorded gc" || bad "t: rerun exit $code; verdict: $(head -1 "$SCRATCH/t/work/verdict.txt" 2>&1)"
+in_place t 1 && in_place t 2 && pass "t: both sessions moved back" || bad "t: sessions not back in place"
+
+echo "== u: writing the staged-file list fails part-way"
+setup u
+# Fails only the 2nd entry of the listing of staging, as a full disk would; the per-session listings
+# (one log each) and every other write are untouched.
+WRAPPER=$(patched u wrapper-list-write-fails.sh \
+	-e 's,^		printf .%s.0. "$f" >> "$2" || return 1$,		if [ "$kept" = 1 ] \&\& [ "$2" = "$TMP/staged" ]; then false; else printf "%s\\0" "$f" >> "$2"; fi || return 1 # write fails for case u,')
+[ "$(grep -c 'write fails for case u' "$WRAPPER")" = 1 ] && pass "u: write failure set in the scratch copy" || bad "u: scratch copy not patched"
+before=$(for n in 1 2; do shasum -a 256 < "$(log_of "$(sed -n "${n}p" "$SCRATCH/u/list")")" | cut -d' ' -f1; done | sort)
+code=$(run u env)
+unset WRAPPER
+[ "$code" = 3 ] && head -1 "$SCRATCH/u/work/report.txt" | grep -q '^STOP: .*nothing converted' && pass "u: exit 3, STOP before gc" || bad "u: exit $code; first line: $(head -1 "$SCRATCH/u/work/report.txt")"
+[ "$(grep -c 'gc start' "$SCRATCH/u/work/run.log")" = 0 ] && [ -z "$(find "$SCRATCH/u" -name model-calls.pieces)" ] && pass "u: gc never ran, no pieces file anywhere" || bad "u: gc ran or a pieces file exists"
+after=$(find "$SCRATCH/u/work/agent/sessions" -name model-calls.ndjson -exec shasum -a 256 {} + | cut -d' ' -f1 | sort)
+[ -n "$before" ] && [ "$after" = "$before" ] && pass "u: both logs still staged with their bytes unchanged" || bad "u: staged log hashes differ: before $before, after $after"
+code=$(run u env)
+[ "$code" = 0 ] && grep -q "count check passed: 2 logs converted, 2 with a verified copy and the same rows" "$SCRATCH/u/work/report.txt" && pass "u: rerun converted both" || bad "u: rerun exit $code; $(cat "$SCRATCH/u/work/report.txt")"
+in_place u 1 && in_place u 2 && converted u 1 && converted u 2 && pass "u: both sessions back and converted after the rerun" || bad "u: not both back and converted"
+
+echo "== v: report.txt.prev is a folder, so the earlier report cannot be retired"
+setup v
+mkdir "$SCRATCH/v/work/report.txt.prev"
+echo 'count check passed: 9 logs converted, 9 with a verified copy and the same rows (this gc changed 9, reported 9)' > "$SCRATCH/v/work/report.txt"
+cp -p "$SCRATCH/v/work/report.txt" "$SCRATCH/v/report-before"
+code=$(run v env)
+[ "$code" = 1 ] && grep -qF 'could not retire the previous report.txt; nothing done in this step' "$SCRATCH/v/out.txt" && pass "v: exit 1, could not retire the earlier report" || bad "v: exit $code; $(cat "$SCRATCH/v/out.txt")"
+in_place v 1 && in_place v 2 && [ -z "$(ls -A "$SCRATCH/v/work/agent/sessions")" ] && [ -z "$(find "$SCRATCH/v" -name model-calls.pieces)" ] && pass "v: nothing staged, no pieces file anywhere" || bad "v: staged: $(ls -A "$SCRATCH/v/work/agent/sessions"); pieces: $(find "$SCRATCH/v" -name model-calls.pieces)"
+cmp -s "$SCRATCH/v/work/report.txt" "$SCRATCH/v/report-before" && [ -z "$(ls -A "$SCRATCH/v/work/report.txt.prev")" ] && pass "v: the earlier report.txt is byte-identical, report.txt.prev untouched" || bad "v: report.txt changed or report.txt.prev written into"
+
+echo "== w: two steps in one run; the second STOPs and cannot write report.txt"
+setup w
+stage_first_unbacked w
+# After the first step (session 1, left in staging) has written its pass, report.txt.part becomes a
+# folder and gc fails, so the second step (session 2) STOPs and cannot write report.txt.
+WRAPPER=$(patched w wrapper-second-step-unwritable.sh \
+	-e 's,^done 3< "$LIST"$,done 3< "$LIST"; mkdir "$REPORT.part" # report.txt unwritable after the first step for case w,' \
+	-e 's,2> "$WORK/gc.err")$,2> "$WORK/gc.err"; [ ! -d "$REPORT.part" ]) # gc fails in the second step for case w,')
+[ "$(grep -c 'for case w' "$WRAPPER")" = 2 ] && pass "w: unwritable report and gc failure set in the scratch copy" || bad "w: scratch copy not patched"
+code=$(run w env)
+unset WRAPPER
+[ "$code" = 3 ] && [ ! -e "$SCRATCH/w/work/report.txt" ] && pass "w: exit 3, no report.txt" || bad "w: exit $code; report.txt: $(cat "$SCRATCH/w/work/report.txt" 2>&1)"
+[ "$(grep -c 'gc start' "$SCRATCH/w/work/run.log")" = 2 ] && head -1 "$SCRATCH/w/work/verdict.txt" | grep -q '^STOP: gc exited 1' && pass "w: both steps ran gc, the second recorded a STOP" || bad "w: gc ran $(grep -c 'gc start' "$SCRATCH/w/work/run.log") times; verdict: $(cat "$SCRATCH/w/work/verdict.txt" 2>&1)"
+[ "$(wc -l < "$SCRATCH/w/work/report.txt.prev" | tr -d ' ')" = 1 ] && grep -q '^count check passed: 1 logs converted, 1 with a verified copy' "$SCRATCH/w/work/report.txt.prev" && pass "w: the first step's pass is in report.txt.prev" || bad "w: report.txt.prev: $(cat "$SCRATCH/w/work/report.txt.prev" 2>&1)"
+grep -q '^STOP: gc exited 1' "$SCRATCH/w/out.txt" && grep -qF 'no report from this step exists' "$SCRATCH/w/out.txt" && pass "w: STOP on stderr says no report from this step exists" || bad "w: output: $(cat "$SCRATCH/w/out.txt")"
 
 echo "== p: something recreates a staged session's folder while it is staged"
 setup p
