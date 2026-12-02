@@ -820,7 +820,8 @@ The response payload is:
 
 ```json
 {
-	"toolNames": ["echo_host"]
+	"toolNames": ["echo_host"],
+	"withheldToolNames": []
 }
 ```
 
@@ -828,7 +829,13 @@ These tools are registered before the next model call. New non-hidden tools
 are enabled automatically; new hidden tools are registered without being enabled.
 Re-sending `set_host_tools` replaces the previous host-owned set, preserving the
 enabled state of surviving host tools. Names must be unique and cannot conflict
-with an existing non-host tool.
+with an existing non-host tool. When the session was launched with a tool
+maximum (an agent's `tools` list via `--agent`, or an explicit `--tools` list),
+host tools whose names are outside it are withheld: never registered or enabled,
+omitted from `toolNames`, listed in `withheldToolNames`, and logged as a warning.
+In RPC mode `--tools` may name host tools the session will receive later (for
+example `--tools read,read_board`); startup rejects only built-in tools that are
+unavailable in the session.
 
 Definitions also accept `hidden?: boolean`,
 `loadMode?: "essential" | "discoverable"`, and `readsSkillUris?: boolean`.

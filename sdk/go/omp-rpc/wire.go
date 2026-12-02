@@ -7403,7 +7403,8 @@ func (v *SetTodosResult) decodeFrom(raw map[string]json.RawMessage) error {
 }
 
 type SetHostToolsResult struct {
-	ToolNames []string `json:"toolNames"`
+	ToolNames         []string `json:"toolNames"`
+	WithheldToolNames []string `json:"withheldToolNames,omitempty"`
 }
 
 func (v *SetHostToolsResult) UnmarshalJSON(data []byte) error {
@@ -7414,6 +7415,7 @@ func (v *SetHostToolsResult) decodeFrom(raw map[string]json.RawMessage) error {
 	var out SetHostToolsResult
 	d := fieldDecoder{raw: raw, owner: "SetHostToolsResult"}
 	d.required("toolNames", &out.ToolNames)
+	d.optional("withheldToolNames", &out.WithheldToolNames)
 	if d.err != nil {
 		return d.err
 	}
@@ -8130,7 +8132,7 @@ type SetHostToolsCommand struct {
 	Tools []HostToolDefinition `json:"tools"`
 }
 
-// SetHostTools sends "set_host_tools": Replace the host-owned tools the server may call back into.
+// SetHostTools sends "set_host_tools": Replace the host-owned tools the server may call back into. Tools outside the session's launch tool maximum (agent `tools` or `--tools`) are withheld, never registered, and listed in `withheldToolNames`.
 func (c Commands) SetHostTools(ctx context.Context, p SetHostToolsCommand) ([]string, error) {
 	var out SetHostToolsResult
 	err := c.call(ctx, "set_host_tools", p, 0, &out)

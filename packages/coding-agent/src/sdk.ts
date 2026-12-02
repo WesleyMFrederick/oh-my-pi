@@ -4730,6 +4730,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
 		const explicitlyRequestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
+		// The launch list as given, before the session adds built-ins below. RPC host
+		// tools are limited to these names: a built-in the session added (manage_skill
+		// under auto-learn, yield, checkpoint/rewind) never lets a host tool of that name in.
+		const launchToolNameLimit = explicitlyRequestedToolNames && new Set(explicitlyRequestedToolNames);
 		// When `requireYieldTool` is set, the subagent's prompts and idle-reminders demand a
 		// `yield` call to terminate. The tool registry already includes `yield` (see
 		// `createTools`), but an explicit `toolNames` list (agent frontmatter `tools` omits
@@ -5613,6 +5617,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
 			xdev: toolSession.xdev,
 			presentationPinnedToolNames,
+			toolNameLimit: launchToolNameLimit,
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,

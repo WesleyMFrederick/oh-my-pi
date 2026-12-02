@@ -34,6 +34,7 @@ import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-p
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { cfgToolsXdev } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 
 const toolActivationExtension: ExtensionFactory = pi => {
 	pi.registerTool({
@@ -951,6 +952,124 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		} finally {
 			await session.dispose();
 		}
+	});
+
+	describe("RPC host tools under a launch tool maximum", () => {
+		const hostTool = (name: string): AgentTool =>
+			({
+				name,
+				label: name,
+				description: `Host-owned ${name} tool.`,
+				parameters: type({}),
+				async execute() {
+					return { content: [{ type: "text", text: name }] };
+				},
+			}) satisfies AgentTool;
+
+		it("Given a maximum [read, grep], when the host sets [archive_workspace, read_board], then neither is registered or enabled and both are withheld", async () => {
+			// Given
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				toolNames: ["read", "grep"],
+			});
+			try {
+				// When
+				const { withheldToolNames } = await session.refreshRpcHostTools([
+					hostTool("archive_workspace"),
+					hostTool("read_board"),
+				]);
+				// Then
+				expect(withheldToolNames).toEqual(["archive_workspace", "read_board"]);
+				expect(session.getToolByName("archive_workspace")).toBeUndefined();
+				expect(session.getToolByName("read_board")).toBeUndefined();
+				expect(session.getEnabledToolNames()).not.toContain("archive_workspace");
+				expect(session.getEnabledToolNames()).not.toContain("read_board");
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it("Given a maximum that includes read_board, when the host sets [archive_workspace, read_board], then only read_board is registered and enabled", async () => {
+			// Given
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				toolNames: ["read", "read_board"],
+			});
+			try {
+				// When
+				const { withheldToolNames } = await session.refreshRpcHostTools([
+					hostTool("archive_workspace"),
+					hostTool("read_board"),
+				]);
+				// Then
+				expect(withheldToolNames).toEqual(["archive_workspace"]);
+				expect(session.getToolByName("archive_workspace")).toBeUndefined();
+				expect(session.getToolByName("read_board")).toBeDefined();
+				expect(session.getEnabledToolNames()).toContain("read_board");
+				expect(session.getEnabledToolNames()).not.toContain("archive_workspace");
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it("Given no maximum, when the host sets [archive_workspace], then it is registered and enabled", async () => {
+			// Given
+			const { session } = await createAgentSession(baseOptions(makeTempDir()));
+			try {
+				// When
+				const { withheldToolNames } = await session.refreshRpcHostTools([hostTool("archive_workspace")]);
+				// Then
+				expect(withheldToolNames).toEqual([]);
+				expect(session.getToolByName("archive_workspace")).toBeDefined();
+				expect(session.getEnabledToolNames()).toContain("archive_workspace");
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it("Given a withheld host tool, when setActiveToolsByName names it, then it does not become enabled", async () => {
+			// Given
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				toolNames: ["read", "grep"],
+			});
+			try {
+				await session.refreshRpcHostTools([hostTool("archive_workspace")]);
+				// When
+				await session.setActiveToolsByName([...session.getEnabledToolNames(), "archive_workspace"]);
+				// Then
+				expect(session.getToolByName("archive_workspace")).toBeUndefined();
+				expect(session.getEnabledToolNames()).not.toContain("archive_workspace");
+				expect(session.getActiveToolNames()).not.toContain("archive_workspace");
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it("Given a maximum [read] and auto-learn turned off after launch, when the host sets [manage_skill], then it is withheld", async () => {
+			// Given
+			const settings = Settings.isolated();
+			cfgAutolearnEnabled.set(settings, true);
+			const { session } = await createAgentSession({
+				...baseOptions(makeTempDir()),
+				settings,
+				toolNames: ["read"],
+			});
+			try {
+				expect(session.getToolByName("manage_skill")).toBeDefined();
+				cfgAutolearnEnabled.set(settings, false);
+				await session.reconcileBuiltinTools();
+				expect(session.getToolByName("manage_skill")).toBeUndefined();
+				// When
+				const { withheldToolNames } = await session.refreshRpcHostTools([hostTool("manage_skill")]);
+				// Then
+				expect(withheldToolNames).toEqual(["manage_skill"]);
+				expect(session.getToolByName("manage_skill")).toBeUndefined();
+				expect(session.getEnabledToolNames()).not.toContain("manage_skill");
+			} finally {
+				await session.dispose();
+			}
+		});
 	});
 
 	it("serializes late extension activation with MCP refreshes", async () => {

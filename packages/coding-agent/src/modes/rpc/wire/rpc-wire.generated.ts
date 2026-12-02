@@ -1672,6 +1672,7 @@ export interface SetHostToolsParams {
 
 export interface SetHostToolsResult {
 	toolNames: string[];
+	withheldToolNames?: string[];
 }
 
 export interface SetHostUriSchemesParams {

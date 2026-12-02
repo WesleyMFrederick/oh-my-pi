@@ -2386,8 +2386,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "set_host_tools": {
 				const tools = normalizeHostToolDefinitions(command.tools);
 				const rpcTools = hostToolBridge.setTools(tools);
-				await session.refreshRpcHostTools(rpcTools);
-				return success(id, "set_host_tools", { toolNames: tools.map(tool => tool.name) });
+				const { withheldToolNames } = await session.refreshRpcHostTools(rpcTools);
+				const withheld = new Set(withheldToolNames);
+				return success(id, "set_host_tools", {
+					toolNames: tools.map(tool => tool.name).filter(name => !withheld.has(name)),
+					withheldToolNames,
+				});
 			}
 
 			case "live_start":

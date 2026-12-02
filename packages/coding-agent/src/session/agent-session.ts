@@ -2793,6 +2793,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			builtInToolNames: config.builtInToolNames,
 			mcpManagerToolNames: config.mcpManagerToolNames,
 			presentationPinnedToolNames: config.presentationPinnedToolNames,
+			toolNameLimit: config.toolNameLimit,
 			ensureWriteRegistered: config.ensureWriteRegistered,
 			isDeviceOnlyWrite: config.isDeviceOnlyWrite,
 			setDeviceOnlyWrite: config.setDeviceOnlyWrite,
@@ -8253,8 +8254,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#deferredExtensionLoad ?? Promise.resolve();
 	}
 
-	/** Replaces host-owned RPC tools before the next model call. */
-	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<void> {
+	/** Replaces host-owned RPC tools before the next model call; returns host tools withheld by the launch tool maximum. */
+	refreshRpcHostTools(rpcTools: AgentTool[]): Promise<{ withheldToolNames: string[] }> {
 		return this.#tools.refreshRpcHostTools(rpcTools);
 	}
 
