@@ -26,6 +26,7 @@ import {
 	type ModelCallPieceMissingError,
 	modelCallPiecesPath,
 	readModelCallLog,
+	tryLockModelCallLog,
 } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -259,6 +260,33 @@ describe("createModelCallJournalStream", () => {
 		expect(error?.message?.content).toEqual([{ type: "text", text: "partial" }]);
 		expect(new Set(records.map(r => r.requestId)).size).toBe(1);
 	});
+
+	it("settles an aborted call while another holder keeps the log's lock, then writes its rows", async () => {
+		const manager = createManager();
+		const logFile = modelCallRecordsPath(manager.getSessionFile()!)!;
+		const lock = await tryLockModelCallLog(logFile);
+		expect(lock).not.toBeNull();
+		const aborted = reply("partial", "aborted");
+		const controller = new AbortController();
+		let message: AssistantMessage;
+		try {
+			const stream = await createModelCallJournalStream(manager, provider({ n: 1 }, aborted))(
+				model,
+				contextWith("q"),
+				{ signal: controller.signal },
+			);
+			controller.abort();
+			message = await stream.result();
+			expect(await Bun.file(logFile).exists()).toBe(false);
+		} finally {
+			lock!.release();
+		}
+		expect(message).toEqual(aborted);
+		// Appends to one log queue in order: this one lands after the call's detached rows.
+		await appendModelCallRecord(logFile, '{"version":2,"key":"after"}');
+		const rows = (await Array.fromAsync(readModelCallLog(logFile))).map(row => JSON.parse(row));
+		expect(rows.map(row => row.phase ?? row.key)).toEqual(["request", "payload", "error", "after"]);
+	}, 10_000);
 
 	it("correlates interleaved concurrent calls by request id", async () => {
 		const manager = createManager();
