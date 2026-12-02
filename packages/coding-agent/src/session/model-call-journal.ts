@@ -26,10 +26,14 @@ export function modelCallRecordsPath(sessionFile: string): string | null {
 
 const pendingCopies = new Map<string, Promise<void>>();
 
+/**
+ * Copy a session's model-call log and pieces to another session. Registers the copy before its
+ * first await, so appends to the destination started after this call wait for it.
+ */
 export async function copyModelCallRecords(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
-	const source = modelCallRecordsPath(sourceSessionFile);
+	const unresolvedSource = modelCallRecordsPath(sourceSessionFile);
 	const destination = modelCallRecordsPath(destinationSessionFile);
-	if (!source || !destination || path.resolve(source) === path.resolve(destination)) return;
+	if (!unresolvedSource || !destination || path.resolve(unresolvedSource) === path.resolve(destination)) return;
 	const key = path.resolve(destination);
 	// Session artifacts and fork paths both copy the same records; the second caller waits for the first.
 	const pending = pendingCopies.get(key);
@@ -37,7 +41,7 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 	// A copy into our source may still be staging its log; wait for it so we inherit its rows.
 	// Captured before our own entry exists, so a copy only ever waits on copies started earlier
 	// (no wait cycles, even for concurrent A->B and B->A).
-	const upstream = pendingCopies.get(path.resolve(source));
+	const upstream = pendingCopies.get(path.resolve(unresolvedSource));
 	const copyOne = async (from: string, to: string): Promise<"copied" | "absent" | "exists" | "failed"> => {
 		try {
 			await fs.promises.copyFile(from, to, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
@@ -55,6 +59,14 @@ export async function copyModelCallRecords(sourceSessionFile: string, destinatio
 	};
 	const copy = (async () => {
 		await upstream;
+		// Records sit beside the journal's real name: a session reached through a symlink keeps
+		// them next to the link's target, not next to the link.
+		let realSource = sourceSessionFile;
+		try {
+			realSource = await fs.promises.realpath(sourceSessionFile);
+		} catch {}
+		const source = modelCallRecordsPath(realSource);
+		if (!source || path.resolve(source) === key) return;
 		const directory = path.dirname(destination);
 		try {
 			await fs.promises.mkdir(directory, { recursive: true });

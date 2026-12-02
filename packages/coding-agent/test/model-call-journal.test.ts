@@ -509,6 +509,41 @@ describe("createModelCallJournalStream", () => {
 		expect(errors).toEqual([]);
 	});
 
+	it("a continuation append waits for the journal copy started by an artifacts copy", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(modelCallRecordsPath(source)!, row);
+		const manager = createManager();
+
+		// The moved session keeps working while its artifacts copy runs in the background.
+		const artifacts = copySessionArtifacts(source, manager.getSessionFile()!);
+		await (
+			await createModelCallJournalStream(manager, provider({}, reply("continued")))(
+				model,
+				contextWith("continue"),
+				undefined,
+			)
+		).result();
+		await artifacts;
+
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(modelCallRecordsPath(manager.getSessionFile()!)!, {
+				onUnreadable: error => errors.push(error),
+			}),
+		);
+		expect(errors).toEqual([]);
+		expect(lines.slice(0, rows.length)).toEqual(rows);
+		expect(lines.slice(rows.length).map(line => (JSON.parse(line) as ModelCallJournalData).phase)).toEqual([
+			"request",
+			"payload",
+			"response",
+		]);
+	});
+
 	it("a copy never publishes rows beside a stale pieces file", async () => {
 		const source = path.join(dir, "source.jsonl");
 		const destination = path.join(dir, "destination.jsonl");
