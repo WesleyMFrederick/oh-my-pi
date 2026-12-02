@@ -3028,6 +3028,24 @@ describe("runGcCommand model-call backfill", () => {
 		expect(await Array.fromAsync(readModelCallLog(childLog))).toEqual(rows);
 		expect(await Bun.file(childLog).text()).not.toContain(prompt);
 	});
+
+	test("--model-calls leaves a user file named like a log alone when no transcript owns it", async () => {
+		const prompt = "A user's own notes, repeated. ".repeat(60);
+		const rows = [1, 2].map(turn => JSON.stringify({ version: 2, key: `u${turn}`, context: { prompt, turn } }));
+		const artifacts = (await writeSession(root, "project", Bun.randomUUIDv7(), "complete")).slice(
+			0,
+			-".jsonl".length,
+		);
+		const userFile = path.join(artifacts, "local", "model-calls.ndjson");
+		await Bun.write(userFile, `${rows.join("\n")}\n`);
+		await agePath(userFile);
+
+		const result = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+		expect(result.modelCalls).toMatchObject({ logs: 0, converted: 0, errors: [] });
+		expect(await Bun.file(userFile).text()).toBe(`${rows.join("\n")}\n`);
+		expect(await fs.exists(path.join(path.dirname(userFile), "model-calls.pieces"))).toBe(false);
+	});
 });
 
 describe("runGcCommand replay data stripping", () => {

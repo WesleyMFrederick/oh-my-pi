@@ -250,15 +250,26 @@ async function knownPieces(file: string): Promise<KnownPieces> {
 	return pending;
 }
 
-const LOG_LOCK_OPTIONS = { retries: 300, retryDelayMs: 10 };
+/** A journal append waits for the lock as long as it takes: an OS lock drops when its holder dies. */
+const LOG_LOCK_OPTIONS = { retries: Number.POSITIVE_INFINITY, retryDelayMs: 10 };
 const logWriteQueues = new Map<string, Promise<void>>();
 
 /**
- * The log's cross-process write lock (an OS lock on `<log>.lock`), taken without waiting;
- * null while a journal append or a backfill swap holds it.
+ * The path the log's lock is keyed on: the real path of its directory (created first, as the
+ * lock lives beside the log) plus its name, so every spelling of one log contends for one lock.
  */
-export function tryLockModelCallLog(logFile: string): FileLockHandle | null {
-	return tryAcquireFileLock(logFile);
+async function modelCallLogLockKey(logFile: string): Promise<string> {
+	const dir = path.dirname(path.resolve(logFile));
+	await fs.promises.mkdir(dir, { recursive: true });
+	return path.join(await fs.promises.realpath(dir), path.basename(logFile));
+}
+
+/**
+ * The log's cross-process write lock (an OS lock keyed on its canonical path), taken without
+ * waiting; null while a journal append or a backfill swap holds it.
+ */
+export async function tryLockModelCallLog(logFile: string): Promise<FileLockHandle | null> {
+	return tryAcquireFileLock(await modelCallLogLockKey(logFile));
 }
 
 /** Run `fn` holding the log's write lock: appends in this process queue, other processes contend. */
@@ -270,9 +281,7 @@ async function withLogWriteLock(logFile: string, fn: () => Promise<void>): Promi
 	logWriteQueues.set(key, tail);
 	await previous;
 	try {
-		// The lock file lives beside the log, so its directory must exist first.
-		await fs.promises.mkdir(path.dirname(logFile), { recursive: true });
-		await withFileLock(logFile, fn, LOG_LOCK_OPTIONS);
+		await withFileLock(await modelCallLogLockKey(logFile), fn, LOG_LOCK_OPTIONS);
 	} finally {
 		resolve();
 		if (logWriteQueues.get(key) === tail) logWriteQueues.delete(key);

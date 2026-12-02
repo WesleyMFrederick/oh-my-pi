@@ -13,6 +13,7 @@ import {
 	ENCODED_ROW_MARKER,
 	modelCallPiecesPath,
 	readModelCallLog,
+	tryLockModelCallLog,
 } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 
 let dir: string;
@@ -137,6 +138,59 @@ describe("backfillModelCallLog", () => {
 		expect(await scratchDirs()).toEqual([]);
 	});
 
+	it("leaves the originals alone when the log is rewritten in place to the same size and mtime", async () => {
+		const original = `${requestRows("same").join("\n")}\n`;
+		await Bun.write(log, original);
+		// A whole-millisecond mtime, so utimes can restore it exactly.
+		const mtime = new Date(1_700_000_000_000);
+		await fs.utimes(log, mtime, mtime);
+		const rewritten = original.replace("same-0", "SAME-0");
+
+		const result = await backfillModelCallLog(log, {
+			apply: true,
+			beforeSwap: async () => {
+				const before = await fs.stat(log, { bigint: true });
+				const handle = await fs.open(log, "r+");
+				try {
+					await handle.write(rewritten, 0);
+				} finally {
+					await handle.close();
+				}
+				await fs.utimes(log, mtime, mtime);
+				const after = await fs.stat(log, { bigint: true });
+				expect([after.ino, after.size, after.mtimeNs]).toEqual([before.ino, before.size, before.mtimeNs]);
+			},
+		});
+
+		expect(result.status).toBe("changed-during-run");
+		expect(await Bun.file(log).text()).toBe(rewritten);
+		expect(await snapshot(modelCallPiecesPath(log))).toBeNull();
+		expect(await scratchDirs()).toEqual([]);
+	});
+
+	it("keys the log's write lock on its real path, so a symlinked root contends with the real one", async () => {
+		const link = path.join(dir, "link");
+		await fs.symlink(dir, link);
+		const viaLink = path.join(link, "session", "model-calls.ndjson");
+		const lock = await tryLockModelCallLog(log);
+		expect(lock).not.toBeNull();
+		let appended = false;
+		let pending: Promise<void>;
+		try {
+			expect(await tryLockModelCallLog(viaLink)).toBeNull();
+			pending = appendModelCallRecord(viaLink, '{"version":2,"key":"waits"}').then(() => {
+				appended = true;
+			});
+			// Real delay: the writer retries the OS lock on the platform clock, and staying blocked has no event to await.
+			await Bun.sleep(50);
+			expect(appended).toBe(false);
+		} finally {
+			lock!.release();
+		}
+		await pending;
+		expect(await Bun.file(log).text()).toBe('{"version":2,"key":"waits"}\n');
+	});
+
 	it("reports a mismatch and leaves the log alone when a marked row's piece is missing", async () => {
 		const broken = `${ENCODED_ROW_MARKER}{"key":"broken","data":{"\\u0000":"0123456789abcdef0123456789abcdef"}}`;
 		await Bun.write(log, `${[...requestRows("ok"), broken].join("\n")}\n`);
@@ -150,21 +204,19 @@ describe("backfillModelCallLog", () => {
 		expect(await scratchDirs()).toEqual([]);
 	});
 
-	it("keeps a journal append that races the swap readable, with every piece it needs", async () => {
+	it("lets a writer whose piece cache predates the swap append rows that read back", async () => {
 		const [first, ...rest] = requestRows("warm");
 		// Warm the writer's piece cache on the pre-swap pieces file, then add old-format rows.
 		await appendModelCallRecord(log, first!);
 		await fs.appendFile(log, `${rest.join("\n")}\n`);
-		const late = JSON.stringify({ version: 2, key: "late", context: { note: "fresh piece ".repeat(80) } });
-		let pending: Promise<void> | undefined;
-
-		const result = await backfillModelCallLog(log, {
-			apply: true,
-			beforeSwap: async () => {
-				pending = appendModelCallRecord(log, late);
-			},
+		const late = JSON.stringify({
+			version: 2,
+			key: "late",
+			context: { systemPrompt: [SYSTEM_PROMPT], note: "fresh piece ".repeat(80) },
 		});
-		await pending;
+
+		const result = await backfillModelCallLog(log, { apply: true });
+		await appendModelCallRecord(log, late);
 
 		expect(result.status).toBe("converted");
 		expect(await Array.fromAsync(readModelCallLog(log))).toEqual([first, ...rest, late]);

@@ -55,9 +55,14 @@ export interface ModelCallBackfillOptions {
 	beforeSwap?: () => Promise<void>;
 }
 
-/** True for a path segment (or relative path) inside a backfill scratch directory. */
-export function isModelCallBackfillScratchPath(name: string): boolean {
-	return name.split(/[\\/]/).some(part => part.startsWith(SCRATCH_PREFIX));
+/** True for a file `name` (relative to `root`) inside a backfill scratch directory: one holding the owner marker. */
+export async function isModelCallBackfillScratchPath(root: string, name: string): Promise<boolean> {
+	const parts = name.split(/[\\/]/);
+	for (let i = 0; i < parts.length - 1; i++) {
+		if (!parts[i]!.startsWith(SCRATCH_PREFIX)) continue;
+		if (await Bun.file(path.join(root, ...parts.slice(0, i + 1), SCRATCH_OWNER_MARKER)).exists()) return true;
+	}
+	return false;
 }
 
 /**
@@ -137,6 +142,25 @@ function pieceHash(bytes: Uint8Array): string {
 	return Bun.CryptoHasher.hash("sha256", bytes, "hex").slice(0, HASH_CHARS);
 }
 
+/** `source` passed through unchanged, feeding every chunk to `hasher` on the way. */
+function hashing(source: ReadableStream<Uint8Array>, hasher: Bun.CryptoHasher): ReadableStream<Uint8Array> {
+	return source.pipeThrough(
+		new TransformStream<Uint8Array, Uint8Array>({
+			transform(chunk, controller) {
+				hasher.update(chunk);
+				controller.enqueue(chunk);
+			},
+		}),
+	);
+}
+
+/** SHA-256 of `file`'s bytes [0, size), streamed. */
+async function hashPrefix(file: string, size: number): Promise<string> {
+	const hasher = new Bun.CryptoHasher("sha256");
+	for await (const chunk of Bun.file(file).slice(0, size).stream()) hasher.update(chunk);
+	return hasher.digest("hex");
+}
+
 /**
  * Compare the rebuilt lines of both logs. Returns the first differing row index, or
  * undefined when every line matches and both end together.
@@ -200,11 +224,14 @@ export async function backfillModelCallLog(
 		const piecesOut = Bun.file(scratchPieces).writer({ highWaterMark: WRITER_BUFFER_BYTES });
 		const logOut = Bun.file(scratchLog).writer({ highWaterMark: WRITER_BUFFER_BYTES });
 		let newlyEncoded = 0;
+		// The bytes the rewrite was built from; the swap re-hashes them under the write lock.
+		const logHasher = new Bun.CryptoHasher("sha256");
+		const piecesHasher = new Bun.CryptoHasher("sha256");
 		try {
 			// Existing pieces stay valid; copy them line by line (repairing a torn tail) and note their hashes.
 			if (piecesStat) {
 				const decoder = new TextDecoder();
-				const source = Bun.file(piecesFile).slice(0, Number(piecesStat.size)).stream();
+				const source = hashing(Bun.file(piecesFile).slice(0, Number(piecesStat.size)).stream(), piecesHasher);
 				for await (const line of readLines(source)) {
 					await write(piecesOut, line);
 					await write(piecesOut, "\n");
@@ -219,7 +246,7 @@ export async function backfillModelCallLog(
 			// Lossless decoding, so an encoded row re-encodes to the original bytes: fatal keeps invalid
 			// UTF-8 out, and ignoreBOM keeps a leading byte-order mark in the text instead of dropping it.
 			const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-			for await (const line of readLines(Bun.file(logFile).slice(0, logSize).stream())) {
+			for await (const line of readLines(hashing(Bun.file(logFile).slice(0, logSize).stream(), logHasher))) {
 				if (result.rows > 0) await write(logOut, "\n");
 				result.rows += 1;
 				// A row starting with a byte-order mark is never encoded: readers drop the mark, so
@@ -287,12 +314,16 @@ export async function backfillModelCallLog(
 		await options.beforeSwap?.();
 		// A journal append holds this lock across its piece and row writes, so neither can land
 		// between the check and the renames. Busy means a write is in flight: the log is changing.
-		const lock = tryLockModelCallLog(logFile);
+		const lock = await tryLockModelCallLog(logFile);
 		if (!lock) return keepOriginals("changed-during-run");
 		try {
-			if (!sameFile(logStat, await statOrNull(logFile)) || !sameFile(piecesStat, await statOrNull(piecesFile))) {
-				return keepOriginals("changed-during-run");
-			}
+			// Same inode, size and mtime, and the same bytes: an in-place rewrite can keep the first three.
+			const unchanged =
+				sameFile(logStat, await statOrNull(logFile)) &&
+				sameFile(piecesStat, await statOrNull(piecesFile)) &&
+				(await hashPrefix(logFile, logSize)) === logHasher.digest("hex") &&
+				(!piecesStat || (await hashPrefix(piecesFile, Number(piecesStat.size))) === piecesHasher.digest("hex"));
+			if (!unchanged) return keepOriginals("changed-during-run");
 			// Pieces first: the new pieces file holds every old piece, so old rows stay readable in between.
 			await fs.promises.rename(scratchPieces, piecesFile);
 			await fs.promises.rename(scratchLog, logFile);

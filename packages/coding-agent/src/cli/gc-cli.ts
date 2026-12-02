@@ -2000,7 +2000,7 @@ async function collectSessionFiles(transcript: string): Promise<string[]> {
 	const files = [transcript];
 	try {
 		for await (const name of ANY_FILE_GLOB.scan({ cwd: artifactsDir, dot: true, onlyFiles: true })) {
-			if (isCompressScratchPath(name) || isModelCallBackfillScratchPath(name)) continue;
+			if (isCompressScratchPath(name) || (await isModelCallBackfillScratchPath(artifactsDir, name))) continue;
 			files.push(path.join(artifactsDir, name));
 		}
 	} catch (error) {
@@ -2159,13 +2159,14 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 
 /**
  * Rewrite idle sessions' model-call logs into the store-once format
- * ({@link backfillModelCallLog}): the session's own log and those of nested
- * subagent sessions in its artifact tree. A log qualifies once it and its
- * pieces file have been quiet for {@link MODEL_CALL_IDLE_MS}, checked before
- * and again after taking the leases of every session in the tree (a child's
- * lease is its own session id's); the leases are held through the rewrite. A
- * log whose rewrite does not rebuild identical rows is left alone and
- * reported as an error.
+ * ({@link backfillModelCallLog}): the log of each transcript in a session's
+ * tree, its own and those of nested subagent sessions (each found by its
+ * session header), at {@link modelCallRecordsPath}. A log qualifies once it
+ * and its pieces file have been quiet for {@link MODEL_CALL_IDLE_MS}, checked
+ * before and again after taking the leases of every session in the tree (a
+ * child's lease is its own session id's); the leases are held through the
+ * rewrite. A log whose rewrite does not rebuild identical rows is left alone
+ * and reported as an error.
  */
 async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string): Promise<ModelCallsGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
@@ -2206,10 +2207,13 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
 		try {
 			const files = await collectSessionFiles(transcript);
-			const quiet: string[] = [];
+			const present = new Set(files);
+			// Transcripts by path; confirmed by their session header once leased.
+			const quiet: Array<{ transcript: string; log: string }> = [];
 			for (const file of files) {
-				if (path.basename(file) !== MODEL_CALL_RECORDS_FILE) continue;
-				if (await isQuiet(file)) quiet.push(file);
+				const log = modelCallRecordsPath(file);
+				if (!log || !present.has(log)) continue;
+				if (await isQuiet(log)) quiet.push({ transcript: file, log });
 				else result.skippedRecent += 1;
 			}
 			if (quiet.length === 0) continue;
@@ -2218,7 +2222,8 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				result.skippedLive += quiet.length;
 				continue;
 			}
-			for (const log of quiet) {
+			for (const { transcript: owner, log } of quiet) {
+				if (!tree.transcripts.has(owner)) continue;
 				try {
 					// A session may have written and released its lease while the tree was scanned.
 					if (!(await isQuiet(log))) {
@@ -2707,9 +2712,10 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 		// Before archiving and compressing, which then store the stripped transcripts.
 		if (options.runStrip) next.strip = await runStripGc(options, archiveRoot);
 		if (options.runBlobs) next.blobs = await runBlobGc(options, archiveRoot);
-		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
-		// Before compressing, so compression does not spend work on logs this run replaces.
+		// Before archiving, which moves the logs this phase rewrites, and before compressing,
+		// so compression does not spend work on logs this run replaces.
 		if (options.runModelCalls) next.modelCalls = await runModelCallsGc(options, archiveRoot);
+		if (options.runArchive) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
 		if (options.runCompress) next.compress = await runCompressGc(options, archiveRoot);
 		if (options.runWal) next.wal = await runWalGc(options);
 		return next;
