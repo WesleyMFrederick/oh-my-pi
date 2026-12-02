@@ -109,6 +109,10 @@ export interface GcCommandFlags {
 	stale?: boolean;
 	compress?: boolean;
 	modelCalls?: boolean;
+	/** With `--model-calls --apply`: hard-link every replaced log and pieces file here first. */
+	keepOriginals?: string;
+	/** With `--model-calls`: a file listing the root transcripts to process, one path per line. */
+	onlySessions?: string;
 	strip?: boolean;
 	coldArchiveAfterDays?: number;
 	retainNewestGlobal?: number;
@@ -237,6 +241,12 @@ export interface ModelCallsGcResult {
 	allocatedAfter: number;
 	/** Scratch directories a killed run left behind; removed with `--apply`. */
 	leftoverScratchDirs: number;
+	/** Converted logs whose original log and pieces file were kept (`--keep-originals`). */
+	kept: number;
+	/** Paths `--only-sessions` listed; 0 without it. */
+	listed: number;
+	/** Listed paths that are not session transcripts under the sessions root. */
+	listedMissing: string[];
 	errors: string[];
 }
 
@@ -302,6 +312,10 @@ interface ResolvedGcOptions {
 	runStale: boolean;
 	runCompress: boolean;
 	runModelCalls: boolean;
+	/** Absolute `--keep-originals` directory, created and checked to share the sessions root's filesystem. */
+	keepOriginalsDir?: string;
+	/** Resolved root transcript paths from `--only-sessions`. */
+	onlySessions?: Set<string>;
 	runStrip: boolean;
 	coldArchiveAfterDays: number;
 	retainNewestGlobal: number;
@@ -345,6 +359,12 @@ function numberSetting(value: number | undefined, fallback: unknown, defaultValu
 
 async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<ResolvedGcOptions> {
 	const agentDir = path.resolve(flags.agentDir ?? getAgentDir());
+	if (flags.keepOriginals !== undefined && (flags.modelCalls !== true || flags.apply !== true)) {
+		throw new GcOptionError("--keep-originals is only valid with --model-calls --apply");
+	}
+	if (flags.onlySessions !== undefined && flags.modelCalls !== true) {
+		throw new GcOptionError("--only-sessions is only valid with --model-calls");
+	}
 	const selected =
 		flags.blobs === true ||
 		flags.archive === true ||
@@ -383,6 +403,9 @@ async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<Resol
 		runStale: selected ? flags.stale === true : read(cfgGcStale),
 		runCompress: selected ? flags.compress === true : read(cfgGcCompress),
 		runModelCalls: selected ? flags.modelCalls === true : false,
+		keepOriginalsDir:
+			flags.keepOriginals === undefined ? undefined : await resolveKeepOriginalsDir(flags.keepOriginals, agentDir),
+		onlySessions: flags.onlySessions === undefined ? undefined : await readOnlySessions(flags.onlySessions),
 		runStrip: selected ? flags.strip === true : read(cfgGcStrip),
 		coldArchiveAfterDays: numberSetting(
 			flags.coldArchiveAfterDays,
@@ -413,6 +436,104 @@ async function resolveOptions({ flags, progress }: GcCommandArgs): Promise<Resol
 		stripAfterDays: numberSetting(flags.stripAfterDays, read(cfgGcStripAfterDays), cfgGcStripAfterDays.default),
 		track: createProgressTracker(progress),
 	};
+}
+
+/** A gc flag that cannot run as given; raised before any work starts. */
+export class GcOptionError extends Error {
+	override name = "GcOptionError";
+}
+
+/** A `--keep-originals` destination already holds a file other than the original it would keep. */
+export class KeptOriginalConflictError extends Error {
+	override name = "KeptOriginalConflictError";
+}
+
+/** True when `file` is `dir` or lies under it. */
+function isWithin(file: string, dir: string): boolean {
+	const relative = path.relative(dir, file);
+	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+async function realpathIfPresent(file: string): Promise<string> {
+	try {
+		return await fs.realpath(file);
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return file;
+		throw error;
+	}
+}
+
+/**
+ * Create the `--keep-originals` directory and return its real path. It must lie outside the
+ * sessions and archive roots (gc scans those) and on the sessions root's filesystem, since
+ * originals are kept as hard links.
+ */
+async function resolveKeepOriginalsDir(dir: string, agentDir: string): Promise<string> {
+	const sessionsRoot = getSessionsDir(agentDir);
+	const roots = [sessionsRoot, getArchivedSessionsDir(agentDir)];
+	const resolved = path.resolve(dir);
+	const lexicalRoot = roots.find(rootDir => isWithin(resolved, rootDir));
+	if (lexicalRoot) throw new GcOptionError(`--keep-originals ${resolved} lies inside ${lexicalRoot}`);
+	let sessionsDev: number;
+	try {
+		sessionsDev = (await fs.stat(sessionsRoot)).dev;
+	} catch (error) {
+		throw new GcOptionError(
+			`--keep-originals: cannot stat the sessions root ${sessionsRoot}: ${errorMessage(error)}`,
+		);
+	}
+	await fs.mkdir(resolved, { recursive: true });
+	const real = await fs.realpath(resolved);
+	const realRoots = await Promise.all(roots.map(realpathIfPresent));
+	const realRoot = realRoots.find(rootDir => isWithin(real, rootDir));
+	if (realRoot) throw new GcOptionError(`--keep-originals ${resolved} lies inside ${realRoot}`);
+	if ((await fs.stat(real)).dev !== sessionsDev) {
+		throw new GcOptionError(
+			`--keep-originals ${resolved} is on a different filesystem than ${sessionsRoot}; originals are kept as hard links`,
+		);
+	}
+	return real;
+}
+
+/** The resolved root transcript paths listed in `file`, one per line; blank lines are ignored. */
+async function readOnlySessions(file: string): Promise<Set<string>> {
+	let text: string;
+	try {
+		text = await Bun.file(file).text();
+	} catch (error) {
+		throw new GcOptionError(`--only-sessions: cannot read ${file}: ${errorMessage(error)}`);
+	}
+	const listed = new Set(
+		text
+			.split("\n")
+			.map(line => line.trim())
+			.filter(line => line.length > 0)
+			.map(line => path.resolve(line)),
+	);
+	if (listed.size === 0) throw new GcOptionError(`--only-sessions: ${file} lists no sessions`);
+	return listed;
+}
+
+/**
+ * Hard-link each of `files` to the same path under `keepDir` as it has under `sessionsRoot`.
+ * A link a killed run already made (same file) counts as kept; any other file there is a conflict.
+ */
+async function linkOriginals(keepDir: string, sessionsRoot: string, files: string[]): Promise<void> {
+	for (const file of files) {
+		const dest = path.join(keepDir, path.relative(sessionsRoot, file));
+		await fs.mkdir(path.dirname(dest), { recursive: true });
+		try {
+			await fs.link(file, dest);
+		} catch (error) {
+			if (codeOf(error) !== "EEXIST") throw error;
+			const [source, kept] = await Promise.all([fs.stat(file, { bigint: true }), fs.stat(dest, { bigint: true })]);
+			if (source.dev !== kept.dev || source.ino !== kept.ino) {
+				throw new KeptOriginalConflictError(
+					`${dest} already holds different bytes than ${file}; left ${file} unchanged`,
+				);
+			}
+		}
+	}
 }
 
 export function collectGcErrors(result: GcResult): string[] {
@@ -2185,6 +2306,9 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		allocatedBefore: 0,
 		allocatedAfter: 0,
 		leftoverScratchDirs: 0,
+		kept: 0,
+		listed: 0,
+		listedMissing: [],
 		errors: [],
 	};
 	// Archiving can carry a leftover inside an artifact tree into the archive root.
@@ -2194,8 +2318,25 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		Date.now() - GC_WRITE_GRACE_MS,
 		result.errors,
 	);
-	const transcripts = await collectTranscriptFiles(sessionsRoot);
+	let transcripts = await collectTranscriptFiles(sessionsRoot);
+	if (options.onlySessions) {
+		const listed = options.onlySessions;
+		const found = new Set(transcripts.map(transcript => path.resolve(transcript)));
+		transcripts = transcripts.filter(transcript => listed.has(path.resolve(transcript)));
+		result.listed = listed.size;
+		for (const file of listed) {
+			if (found.has(file)) continue;
+			result.listedMissing.push(file);
+			result.errors.push(`${file}: listed in --only-sessions but not a session transcript under ${sessionsRoot}`);
+		}
+	}
 	result.scanned = transcripts.length;
+	const keepDir = options.keepOriginalsDir;
+	// Pieces first, then the log: the order the swap replaces them in.
+	const keepOriginal = keepDir
+		? (log: string, pieces: string | null) =>
+				linkOriginals(keepDir, sessionsRoot, pieces === null ? [log] : [pieces, log])
+		: undefined;
 	const cutoffMs = Date.now() - Math.max(GC_WRITE_GRACE_MS, MODEL_CALL_IDLE_MS);
 	/** True when the log and its pieces file have both been quiet since the cutoff. */
 	const isQuiet = async (log: string): Promise<boolean> => {
@@ -2231,7 +2372,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 						result.skippedRecent += 1;
 						continue;
 					}
-					const backfill = await backfillModelCallLog(log, { apply: options.apply });
+					const backfill = await backfillModelCallLog(log, { apply: options.apply, keepOriginal });
 					result.logs += 1;
 					result.bytesBefore += backfill.logBytesBefore + backfill.piecesBytesBefore;
 					result.bytesAfter += backfill.logBytesAfter + backfill.piecesBytesAfter;
@@ -2241,6 +2382,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 						case "converted":
 							result.wouldConvert += 1;
 							result.converted += 1;
+							if (keepOriginal) result.kept += 1;
 							break;
 						case "would-convert":
 							result.wouldConvert += 1;
@@ -2681,6 +2823,10 @@ function renderText(result: GcResult): string {
 		lines.push(
 			`model-calls: ${counts}, ${formatBytes(modelCalls.bytesBefore)} -> ${formatBytes(modelCalls.bytesAfter)} (${formatBytes(modelCalls.allocatedBefore)} -> ${formatBytes(modelCalls.allocatedAfter)} on disk)`,
 		);
+		if (modelCalls.listed > 0) {
+			lines.push(`model-calls listed sessions: ${modelCalls.listed} (${modelCalls.listedMissing.length} not found)`);
+		}
+		if (modelCalls.kept > 0) lines.push(`model-calls originals kept: ${modelCalls.kept}`);
 		if (modelCalls.skippedLive > 0) lines.push(`model-calls skipped live: ${modelCalls.skippedLive}`);
 		if (modelCalls.skippedRecent > 0) lines.push(`model-calls skipped recent: ${modelCalls.skippedRecent}`);
 		if (modelCalls.changedDuringRun > 0) {

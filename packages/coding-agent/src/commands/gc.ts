@@ -24,6 +24,13 @@ export default class Gc extends Command {
 		"model-calls": Flags.boolean({
 			description: "Rewrite idle sessions' model-call logs to store repeated pieces once",
 		}),
+		"keep-originals": Flags.string({
+			description:
+				"With --model-calls --apply: hard-link each replaced log and pieces file into this directory first",
+		}),
+		"only-sessions": Flags.string({
+			description: "With --model-calls: process only the root transcripts listed in this file, one path per line",
+		}),
 		strip: Flags.boolean({
 			description:
 				"Strip provider replay data (signatures, encrypted reasoning, cached responses) from idle sessions",
@@ -52,6 +59,8 @@ export default class Gc extends Command {
 				stale: flags.stale,
 				compress: flags.compress,
 				modelCalls: flags["model-calls"],
+				keepOriginals: flags["keep-originals"],
+				onlySessions: flags["only-sessions"],
 				strip: flags.strip,
 				coldArchiveAfterDays: flags["cold-archive-after-days"],
 				retainNewestGlobal: flags["retain-newest-global"],

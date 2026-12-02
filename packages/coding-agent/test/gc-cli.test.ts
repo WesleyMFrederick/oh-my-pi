@@ -10,13 +10,17 @@ import {
 	GC_AUTO_COMPRESS_LOG,
 	scheduleGcAutoCompress,
 } from "@oh-my-pi/pi-coding-agent/cli/gc-auto-compress";
-import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import { GcOptionError, type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { MODEL_CALL_RECORDS_FILE, modelCallRecordsPath } from "@oh-my-pi/pi-coding-agent/session/model-call-journal";
-import { appendModelCallRecord, readModelCallLog } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
+import {
+	appendModelCallRecord,
+	modelCallPiecesPath,
+	readModelCallLog,
+} from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -3063,6 +3067,108 @@ describe("runGcCommand model-call backfill", () => {
 		expect(result.modelCalls).toMatchObject({ logs: 0, converted: 0, errors: [] });
 		expect(await Bun.file(logFile).text()).toBe(`${rows.join("\n")}\n`);
 		expect(await fs.exists(path.join(path.dirname(logFile), "model-calls.pieces"))).toBe(false);
+	});
+
+	/** An idle session whose log holds marked rows (so a pieces file exists) and old-format rows to convert. */
+	async function writeIdleLog(label: string): Promise<{ transcript: string; log: string; rows: string[] }> {
+		const prompt = `You are omp (${label}). Follow the rules. `.repeat(60);
+		const rows = [1, 2, 3].map(turn =>
+			JSON.stringify({ version: 2, key: `${label}${turn}`, context: { systemPrompt: [prompt], turn } }),
+		);
+		const transcript = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
+		const log = modelCallRecordsPath(transcript)!;
+		await appendModelCallRecord(log, rows[0]!);
+		await fs.appendFile(log, `${rows.slice(1).join("\n")}\n`);
+		await agePath(log);
+		await agePath(modelCallPiecesPath(log));
+		return { transcript, log, rows };
+	}
+
+	const sha256 = async (file: string): Promise<string> =>
+		Bun.CryptoHasher.hash("sha256", await Bun.file(file).bytes(), "hex");
+
+	test("--keep-originals hard-links the exact replaced log and pieces file before converting", async () => {
+		const { log, rows } = await writeIdleLog("keep");
+		const pieces = modelCallPiecesPath(log);
+		const [logHash, piecesHash] = await Promise.all([sha256(log), sha256(pieces)]);
+		const keepDir = path.join(root, "kept");
+		const relative = path.relative(getSessionsDir(root), log);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir },
+		});
+
+		expect(result.modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
+		expect(await sha256(path.join(keepDir, relative))).toBe(logHash);
+		expect(await sha256(path.join(keepDir, path.dirname(relative), "model-calls.pieces"))).toBe(piecesHash);
+		expect(await sha256(log)).not.toBe(logHash);
+		expect(await Array.fromAsync(readModelCallLog(log))).toEqual(rows);
+		expect(writes.join("")).toContain("model-calls originals kept: 1");
+	});
+
+	test("--keep-originals accepts a link a killed run left, and refuses a different file there", async () => {
+		const keepDir = path.join(root, "kept");
+		const relinked = await writeIdleLog("relinked");
+		const relinkedDest = path.join(keepDir, path.relative(getSessionsDir(root), relinked.log));
+		await fs.mkdir(path.dirname(relinkedDest), { recursive: true });
+		await fs.link(relinked.log, relinkedDest);
+		const relinkedHash = await sha256(relinked.log);
+
+		const first = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir },
+		});
+
+		expect(first.modelCalls).toMatchObject({ converted: 1, kept: 1, errors: [] });
+		expect(await sha256(relinkedDest)).toBe(relinkedHash);
+		expect(await Array.fromAsync(readModelCallLog(relinked.log))).toEqual(relinked.rows);
+
+		const clashing = await writeIdleLog("clashing");
+		const clashingDest = path.join(keepDir, path.relative(getSessionsDir(root), clashing.log));
+		await Bun.write(clashingDest, "other bytes\n");
+		const clashingBefore = await Bun.file(clashing.log).bytes();
+
+		const second = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: keepDir },
+		});
+
+		expect(second.modelCalls).toMatchObject({ converted: 0, kept: 0 });
+		expect(second.modelCalls?.errors).toEqual([expect.stringContaining("already holds different bytes")]);
+		expect(await Bun.file(clashing.log).bytes()).toEqual(clashingBefore);
+		expect(await Bun.file(clashingDest).text()).toBe("other bytes\n");
+	});
+
+	test("--only-sessions converts only the listed sessions and reports listed paths that are missing", async () => {
+		const listed = await writeIdleLog("listed");
+		const other = await writeIdleLog("other");
+		const otherBefore = await Bun.file(other.log).bytes();
+		const missing = path.join(getSessionsDir(root), "project", "gone.jsonl");
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${listed.transcript}\n\n${missing}`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ scanned: 1, converted: 1, listed: 2, listedMissing: [missing] });
+		expect(result.modelCalls?.errors).toEqual([expect.stringContaining(missing)]);
+		expect(await Array.fromAsync(readModelCallLog(listed.log))).toEqual(listed.rows);
+		expect(await Bun.file(other.log).bytes()).toEqual(otherBefore);
+	});
+
+	test("--keep-originals refuses a directory inside the sessions root, or a run without --apply, before converting", async () => {
+		const { log } = await writeIdleLog("refused");
+		const before = await Bun.file(log).bytes();
+		const inside = path.join(getSessionsDir(root), "kept");
+
+		await expect(
+			runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true, keepOriginals: inside } }),
+		).rejects.toThrow(GcOptionError);
+		await expect(
+			runGcCommand({ flags: { agentDir: root, modelCalls: true, keepOriginals: path.join(root, "kept") } }),
+		).rejects.toThrow("--keep-originals is only valid with --model-calls --apply");
+
+		expect(await Bun.file(log).bytes()).toEqual(before);
+		expect(await fs.exists(inside)).toBe(false);
 	});
 });
 
