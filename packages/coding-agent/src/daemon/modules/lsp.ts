@@ -9,7 +9,7 @@
  * tunnel speaks Content-Length-framed LSP JSON-RPC; the unit remaps request
  * ids per session, answers `initialize` from cache for later sessions,
  * replays diagnostics/registrations/progress, closes a session's documents
- * when it detaches, and forwards watched-file changes it observes itself.
+ * when it leaves, and forwards watched-file changes it observes itself.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -57,14 +57,11 @@ const STOP_FREEING_MS = SHUTDOWN_BUDGET_MS + KILL_GRACE_MS + 1_000;
 const EXITED_LINK_CLOSE_MS = 2_000;
 /** How long an acquired instance key stays reserved for the attach that follows. */
 const RESERVATION_MS = 30_000;
-/**
- * With the server limit reached, an attached session with nothing in flight
- * that has been quiet this long may be detached to free its server.
- */
-const IDLE_DETACH_MS = 30 * 1_000;
 /** How long a queued acquire waits for a free server when the caller sent no `waitMs`. */
 const DEFAULT_QUEUE_WAIT_MS = 15 * 1_000;
-/** While acquires wait, how often to look again for a session that went idle; nothing else signals it. */
+/** A cwd lookup at least this slow counts as a queue wait, logged even when the grant follows at once. */
+const LOOKUP_WAIT_LOG_MS = 100;
+/** While acquires wait, how often to look again: a stopping server outliving its kill grace signals nothing. */
 const QUEUE_RECHECK_MS = 1_000;
 
 const LSP_POLICY: UnitPolicy = {
@@ -107,7 +104,6 @@ const ServerParams = type({
 	"initializationOptions?": "unknown",
 	"maxServers?": "number",
 	"waitMs?": "number",
-	"idleDetachMs?": "number",
 });
 const UnitParams = type({
 	command: "string",
@@ -193,12 +189,6 @@ class Session {
 	initialized = false;
 	closed = false;
 	lastActivity = Date.now();
-	/**
-	 * When a frame last went to this session: a wait for pushed diagnostics has
-	 * no request in flight, but the server is still talking to it. Not
-	 * {@link lastActivity}, which picks the session a server request goes to.
-	 */
-	lastSent = 0;
 
 	constructor(tunnel: ModuleTunnel) {
 		this.tunnel = tunnel;
@@ -206,7 +196,6 @@ class Session {
 
 	send(message: RpcMessage): void {
 		if (this.closed) return;
-		this.lastSent = Date.now();
 		this.tunnel.send(encodeMessageFrame(message));
 	}
 }
@@ -333,11 +322,6 @@ class LspServerUnit implements ModuleUnit {
 		return this.#cwd;
 	}
 
-	/** Being stopped or already exited; its slot frees once {@link exited} settles. */
-	get stopping(): boolean {
-		return this.#stopping || this.#gone;
-	}
-
 	/**
 	 * Freeing a slot soon: the process has already exited (the unit closes shortly),
 	 * or it is stopping within the shutdown budget plus the SIGKILL grace. A process
@@ -350,36 +334,6 @@ class LspServerUnit implements ModuleUnit {
 	/** When the last session left (or the unit started); orders lingering servers for eviction. */
 	get availableSince(): number {
 		return this.#availableSince;
-	}
-
-	/**
-	 * Latest activity of the attached sessions, frames sent to them included, when every one of them could be
-	 * detached (nothing in flight in either direction); undefined when none is
-	 * attached, one is busy, or the server is going away.
-	 */
-	detachableSince(): number | undefined {
-		if (this.#sessions.size === 0 || this.stopping) return undefined;
-		let latest = 0;
-		for (const session of this.#sessions) {
-			if (this.#initializeWaiters.has(session)) return undefined;
-			for (const pending of session.pendingClientRequests.values()) if (pending.relay) return undefined;
-			latest = Math.max(latest, session.lastActivity, session.lastSent);
-		}
-		for (const pending of this.#pending.values()) {
-			if (pending.session && !pending.drop && this.#sessions.has(pending.session)) return undefined;
-		}
-		return latest;
-	}
-
-	/** Close every attached session's tunnel; returns their client session ids. */
-	detachSessions(): string[] {
-		const detached: string[] = [];
-		for (const session of [...this.#sessions]) {
-			detached.push(session.tunnel.client.session ?? session.tunnel.client.connectionId);
-			session.tunnel.close();
-			this.#closeSession(session);
-		}
-		return detached;
 	}
 
 	pids(): number[] {
@@ -516,8 +470,6 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	#fromSessionBytes(session: Session, chunk: Uint8Array): void {
-		// Any bytes count, even a partial frame: the session is mid-request, not idle.
-		session.lastActivity = Date.now();
 		try {
 			session.framer.push(chunk);
 			for (const text of session.framer.drain(header => {
@@ -752,10 +704,7 @@ class LspServerUnit implements ModuleUnit {
 		if (pending.initialize) {
 			this.#initializeInFlight = false;
 			if (message.error) {
-				for (const [session, id] of this.#initializeWaiters) {
-					session.lastActivity = Date.now();
-					session.send({ ...message, id });
-				}
+				for (const [session, id] of this.#initializeWaiters) session.send({ ...message, id });
 				this.#initializeWaiters.clear();
 				this.#stopReason ??= "initialize failed";
 				this.#killServer();
@@ -763,18 +712,13 @@ class LspServerUnit implements ModuleUnit {
 			}
 			this.#initializeResult = message.result;
 			this.#initializeCached = true;
-			for (const [session, id] of this.#initializeWaiters) {
-				session.lastActivity = Date.now();
-				session.send(rpcResult(id, message.result));
-			}
+			for (const [session, id] of this.#initializeWaiters) session.send(rpcResult(id, message.result));
 			this.#initializeWaiters.clear();
 			return;
 		}
 		const session = pending.session;
 		if (!session || session.closed || pending.drop || pending.originalId === undefined) return;
 		session.forwardedIds.delete(pending.originalId);
-		// Idleness counts from the end of a request, not its start.
-		session.lastActivity = Date.now();
 		session.send({ ...message, id: pending.originalId });
 	}
 
@@ -868,7 +812,6 @@ class LspServerUnit implements ModuleUnit {
 		for (const session of this.#sessions) {
 			if (!session.initialized || session.closed) continue;
 			data ??= encodeMessageFrame(message);
-			session.lastSent = Date.now();
 			session.tunnel.send(data);
 		}
 	}
@@ -1050,7 +993,6 @@ interface QueueWaiter {
 	label: string;
 	cwd: string;
 	limit: number;
-	idleDetachMs: number;
 	client: ModuleClient;
 	enqueuedAt: number;
 	/** Not granted once its cwd lookup finished: every outcome is logged, as is any failure. */
@@ -1086,7 +1028,6 @@ function acquireLimited(
 		label: serverLabel(server.command, identity),
 		cwd: server.cwd,
 		limit,
-		idleDetachMs: server.idleDetachMs ?? IDLE_DETACH_MS,
 		client,
 		enqueuedAt: Date.now(),
 		waited: false,
@@ -1109,6 +1050,8 @@ function acquireLimited(
 		// Expired or its client disconnected during the lookup.
 		if (!waiters.includes(waiter)) return;
 		waiter.scope = projectScope(dir);
+		// The logged wait includes the lookup: a slow one is a wait even when the grant follows at once.
+		if (Date.now() - waiter.enqueuedAt >= LOOKUP_WAIT_LOG_MS) waiter.waited = true;
 		pumpQueue();
 		if (waiters.includes(waiter)) waiter.waited = true;
 	});
@@ -1147,8 +1090,8 @@ function settleWaiter(
 /**
  * Grant what the queue can, strictly in arrival order: reuse a free server of
  * the caller's identity, start a new one under the limit, or free a slot by
- * stopping a lingering server or detaching an idle session. A waiter that
- * cannot be served yet holds back every waiter behind it.
+ * stopping a lingering server. A waiter that cannot be served yet holds back
+ * every waiter behind it.
  */
 function pumpQueue(): void {
 	if (pumping) {
@@ -1166,8 +1109,11 @@ function pumpQueue(): void {
 			for (const waiter of [...waiters]) {
 				if (!waiters.includes(waiter)) continue;
 				if (!isReady(waiter)) break;
-				const granted = grantSlot(waiter) ?? (freeing ? undefined : freeSlot(waiter));
-				if (!granted) break;
+				const granted = grantSlot(waiter);
+				if (!granted) {
+					if (!freeing) stopLingering();
+					break;
+				}
 				settleWaiter(waiter, "granted", granted);
 			}
 		} while (pumpAgain);
@@ -1207,51 +1153,20 @@ function isInstanceOf(key: string, identity: string): boolean {
 	return key === identity || key.startsWith(`${identity}#`);
 }
 
-/**
- * At the limit: stop the least recently used lingering server, else detach the
- * longest-idle attached session. A detached server of the waiter's identity is
- * handed over (the returned reservation); any other is stopped and its exit
- * pumps the queue again.
- */
-function freeSlot(waiter: ReadyWaiter): LspAcquireResult | undefined {
+/** At the limit: stop the least recently used lingering server; its exit pumps the queue again. */
+function stopLingering(): void {
 	let lingering: LspServerUnit | undefined;
 	for (const unit of liveUnits.values()) {
 		if (!unit.available || reservations.has(unit.slot)) continue;
 		if (!lingering || unit.availableSince < lingering.availableSince) lingering = unit;
 	}
-	if (lingering) {
-		logger.info("LSP server freed for queue", {
-			label: lingering.label,
-			cwd: lingering.cwd,
-			how: "stopped-lingering",
-		});
-		void lingering.stop("stopped for a queued server");
-		return undefined;
-	}
-	const now = Date.now();
-	let idle: LspServerUnit | undefined;
-	let idleSince = Number.POSITIVE_INFINITY;
-	for (const unit of liveUnits.values()) {
-		const since = unit.detachableSince();
-		if (since === undefined || now - since < waiter.idleDetachMs || since >= idleSince) continue;
-		idle = unit;
-		idleSince = since;
-	}
-	if (!idle) return undefined;
-	const detachedSession = idle.detachSessions().join(", ");
+	if (!lingering) return;
 	logger.info("LSP server freed for queue", {
-		label: idle.label,
-		cwd: idle.cwd,
-		how: "detached-idle-session",
-		detachedSession,
+		label: lingering.label,
+		cwd: lingering.cwd,
+		how: "stopped-lingering",
 	});
-	const prefix = `${scopeKey(waiter.scope)}\0`;
-	if (idle.slot.startsWith(prefix)) {
-		const key = idle.slot.slice(prefix.length);
-		if (isInstanceOf(key, waiter.identity)) return reserve(waiter.scope, key, idle.slot, waiter.client.connectionId);
-	}
-	void idle.stop("idle session detached for a queued server");
-	return undefined;
+	void lingering.stop("stopped for a queued server");
 }
 
 function serverLabel(command: string, key: string): string {
@@ -1326,14 +1241,23 @@ export const lspModule: DaemonModule = {
 		for (const lookup of lookups) {
 			if (lookup.connectionId === client.connectionId) lookup.disconnected.resolve();
 		}
-		for (const waiter of [...waiters]) {
-			if (waiter.client.connectionId === client.connectionId) {
-				settleWaiter(waiter, "cancelled", new Error("lsp acquire cancelled: client disconnected"));
+		// Every cancel and release pumps; held as if pumping so the queue is pumped once after all of this
+		// client's waiters are gone: a dead waiter must not stop a lingering server a live one behind it could reuse.
+		pumping = true;
+		try {
+			for (const waiter of [...waiters]) {
+				if (waiter.client.connectionId === client.connectionId) {
+					settleWaiter(waiter, "cancelled", new Error("lsp acquire cancelled: client disconnected"));
+				}
 			}
+			for (const [slot, reservation] of reservations) {
+				if (reservation.connectionId === client.connectionId) releaseReservation(slot);
+			}
+		} finally {
+			pumping = false;
+			pumpAgain = false;
 		}
-		for (const [slot, reservation] of reservations) {
-			if (reservation.connectionId === client.connectionId) releaseReservation(slot);
-		}
+		pumpQueue();
 	},
 	async dispose() {
 		// Held as if pumping: a cancelled head must not grant the waiter behind it.

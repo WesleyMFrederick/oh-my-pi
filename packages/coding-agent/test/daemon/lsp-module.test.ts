@@ -207,7 +207,7 @@ function acquire(client: DaemonClient, server: LspServerParams, queue: QueuePara
 
 /**
  * Acquire instance 0 of `server` once the daemon has noticed the previous
- * session detached; other instances acquired meanwhile are unreserved.
+ * session left; other instances acquired meanwhile are unreserved.
  */
 async function acquireIdle(client: DaemonClient, server: LspServerParams): Promise<LspAcquireResult> {
 	const first = lspInstanceKey(muxServerKey(server), 0);
@@ -627,17 +627,14 @@ describe("lsp server limit", () => {
 	);
 
 	test(
-		"a session with a request in flight is never detached: the waiter expires with LspServerQueueTimeoutError and no second server starts",
+		"with every server attached, the waiter expires with LspServerQueueTimeoutError and no second server starts",
 		async () => {
 			const client = await daemon();
 			const first = await connect(client, flavor("a"), { queue: { maxServers: 1 } });
 			await first.initialize();
-			first.send(
-				encodeMessageFrame({ jsonrpc: "2.0", id: 90, method: "fake/echo", params: { value: "held", hold: true } }),
-			);
 			await trackedState(first);
 
-			const error = await acquire(client, flavor("b"), { maxServers: 1, waitMs: 1_500, idleDetachMs: 1 }).then(
+			const error = await acquire(client, flavor("b"), { maxServers: 1, waitMs: 1_500 }).then(
 				() => undefined,
 				(failure: unknown) => failure,
 			);
@@ -651,7 +648,7 @@ describe("lsp server limit", () => {
 	);
 
 	test(
-		"waiters behind a recently active session are granted in arrival order as slots free",
+		"waiters behind an attached session are granted in arrival order as slots free",
 		async () => {
 			const client = await daemon();
 			const first = await connect(client, flavor("a"), { queue: { maxServers: 1 } });
@@ -680,53 +677,6 @@ describe("lsp server limit", () => {
 			second.close();
 			await waitC;
 			expect(granted).toEqual(["b", "c"]);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
-
-	test(
-		"a session idle past the detach threshold is detached and its server stopped for another identity",
-		async () => {
-			const client = await daemon();
-			const first = await connect(client, flavor("a"), { queue: { maxServers: 1 } });
-			await first.initialize();
-			const firstState = await trackedState(first);
-			let detached = false;
-			void first.closed.then(() => {
-				detached = true;
-			});
-
-			const second = await connect(client, flavor("b"), {
-				queue: { maxServers: 1, waitMs: 10_000, idleDetachMs: 200 },
-			});
-			await second.initialize();
-			const secondState = await trackedState(second);
-
-			await until("idle session detached", () => (detached ? true : undefined));
-			expect(secondState.pid).not.toBe(firstState.pid);
-			expect(isAlive(firstState.pid)).toBe(false);
-		},
-		DAEMON_TEST_TIMEOUT_MS,
-	);
-
-	test(
-		"a session idle past the detach threshold hands its server to a caller of the same identity without a restart",
-		async () => {
-			const client = await daemon();
-			const server = flavor("a");
-			const first = await connect(client, server, { queue: { maxServers: 1 } });
-			await first.initialize();
-			const firstState = await trackedState(first);
-
-			const reservation = await acquire(client, server, { maxServers: 1, waitMs: 10_000, idleDetachMs: 200 });
-			expect(reservation.key).toBe(lspInstanceKey(muxServerKey(server), 0));
-			const second = await connect(client, server, { reservation });
-			await second.initialize();
-			const state = await second.state();
-
-			expect(state.pid).toBe(firstState.pid);
-			expect(state.initializeCount).toBe(1);
-			await first.closed;
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);
@@ -983,6 +933,38 @@ describe("lsp server queue order", () => {
 		await expect(third).rejects.toThrow("client disconnected");
 	}, 5_000);
 
+	test("a disconnecting client's waiters all leave before the queue moves, so a live waiter behind them reuses the lingering server", async () => {
+		const a = await startServer(moduleClient("a"), server("a"));
+		await startServer(moduleClient("b"), server("b"));
+		const gone = moduleClient("gone");
+		// The stalled lookup holds the queue: nothing is granted or stopped while it runs.
+		stall = { dir: path.join(cwd, "stalled"), lookup: Promise.withResolvers<string>() };
+		const abandonedHead = acquireIn(gone, { ...server("c"), cwd: stall.dir });
+		const abandonedNext = acquireIn(gone, server("d"));
+		let reused: LspAcquireResult | undefined;
+		void acquireIn(moduleClient("live"), server("a")).then(reservation => {
+			reused = reservation;
+		});
+		a.tunnel.close();
+		let aStopped = false;
+		void a.child.shutdownRequested.then(() => {
+			aStopped = true;
+		});
+		await drain();
+
+		// Disconnect rejects both waiters at once, so attach handlers to both before it fires.
+		const abandoned = Promise.allSettled([abandonedHead, abandonedNext]);
+		lspModule.disconnected?.(gone);
+		for (const outcome of await abandoned) {
+			expect(outcome.status).toBe("rejected");
+			expect(String((outcome as PromiseRejectedResult).reason)).toContain("client disconnected");
+		}
+		await drain();
+		// Cancelled one by one, the second abandoned waiter would reach the head and stop lingering server a.
+		expect(aStopped).toBe(false);
+		expect(reused?.key).toBe(lspInstanceKey(muxServerKey(server("a")), 0));
+	}, 5_000);
+
 	test("a waiter for a server still stopping holds back a later waiter that a freed server would suit", async () => {
 		const a = await startServer(moduleClient("a"), server("a"));
 		const b = await startServer(moduleClient("b"), server("b"));
@@ -1061,8 +1043,6 @@ describe("lsp server queue order", () => {
 				client: ModuleClient;
 				tunnel: ModuleTunnel;
 				child: FakeChild;
-				inFlight: boolean;
-				closedByTest: boolean;
 			}
 			interface Acquire {
 				arrival: number;
@@ -1084,45 +1064,31 @@ describe("lsp server queue order", () => {
 				exited.add(child);
 				child.exit();
 			};
-			const closeByTest = (entry: Attached) => {
-				entry.closedByTest = true;
-				entry.tunnel.close();
-			};
 
 			const attach = (client: ModuleClient, unit: ModuleUnit, token: string, child: FakeChild) => {
-				const hooks: { data?: (chunk: Uint8Array) => void; close?: () => void; entry?: Attached } = {};
+				const hooks: { close?: () => void; entry?: Attached } = {};
 				let open = true;
 				const tunnel: ModuleTunnel = {
 					client,
 					send: () => true,
 					drained: async () => {},
-					start: (data, close) => {
-						hooks.data = data;
+					start: (_data, close) => {
 						hooks.close = close;
 					},
 					close: () => {
 						if (!open) return;
 						open = false;
-						// The module closing a tunnel to a live server is an idle detach.
-						const entry = hooks.entry;
-						if (entry && !entry.closedByTest && entry.inFlight && !exited.has(child)) {
-							violations.push(`seed ${seed}: detached ${client.connectionId} with a request in flight`);
-						}
 						hooks.close?.();
+						const entry = hooks.entry;
 						if (entry) attached.splice(attached.indexOf(entry), 1);
 					},
 				};
 				unit.attach(tunnel, token);
 				// Refused (the reservation went with its client) or the server already gone.
 				if (!open) return;
-				const entry: Attached = { client, tunnel, child, inFlight: false, closedByTest: false };
+				const entry: Attached = { client, tunnel, child };
 				hooks.entry = entry;
 				attached.push(entry);
-				if (random() < 0.5) {
-					// The fake server never answers: this session stays busy until it leaves.
-					entry.inFlight = true;
-					hooks.data?.(encodeMessageFrame({ jsonrpc: "2.0", id: 1, method: "textDocument/hover", params: {} }));
-				}
 			};
 
 			const onGrant = async (client: ModuleClient, params: LspServerParams, reservation: LspAcquireResult) => {
@@ -1165,7 +1131,7 @@ describe("lsp server queue order", () => {
 				const waitMs = random() < 0.3 ? 20 : 60_000;
 				const entry: Acquire = { arrival, client, startedAt: performance.now(), waitMs, settled: false };
 				acquires.push(entry);
-				void acquireIn(client, params, { waitMs, idleDetachMs: 0 }).then(
+				void acquireIn(client, params, { waitMs }).then(
 					reservation => {
 						entry.settled = true;
 						grants.push(arrival);
@@ -1197,14 +1163,14 @@ describe("lsp server queue order", () => {
 					arrive();
 				} else if (roll < 0.5) {
 					const entry = pick(attached);
-					if (entry) closeByTest(entry);
+					if (entry) entry.tunnel.close();
 				} else if (roll < 0.6) {
 					const client = pick([
 						...attached.map(entry => entry.client),
 						...acquires.filter(entry => !entry.settled).map(entry => entry.client),
 					]);
 					if (client) {
-						for (const entry of attached.filter(entry => entry.client === client)) closeByTest(entry);
+						for (const entry of attached.filter(entry => entry.client === client)) entry.tunnel.close();
 						lspModule.disconnected?.(client);
 					}
 				} else if (roll < 0.75) {
@@ -1237,13 +1203,13 @@ describe("lsp server queue order", () => {
 			await Bun.sleep(recheckMs + slackMs + 100);
 			await settleStops();
 			checkWaits();
-			// A waiter still queued is not grantable: every slot holds a server whose session is mid-request.
+			// A waiter still queued is not grantable: every slot holds a server with a session attached.
 			if (acquires.some(entry => !entry.settled)) {
 				const live = alive();
-				const busy = live.filter(child => attached.some(entry => entry.child === child && entry.inFlight));
-				if (live.length !== limit || busy.length !== live.length) {
+				const free = live.filter(child => !attached.some(entry => entry.child === child));
+				if (live.length !== limit || free.length > 0) {
 					violations.push(
-						`seed ${seed}: a waiter stays queued with ${busy.length} of ${live.length} servers busy`,
+						`seed ${seed}: a waiter stays queued with ${free.length} of ${live.length} servers free`,
 					);
 				}
 			}
@@ -1251,7 +1217,7 @@ describe("lsp server queue order", () => {
 			expect(grants).toEqual([...grants].sort((left, right) => left - right));
 
 			await lspModule.dispose?.();
-			for (const entry of [...attached]) closeByTest(entry);
+			for (const entry of [...attached]) entry.tunnel.close();
 			for (const child of children.splice(0)) exitChild(child);
 			units.clear();
 			await drain();

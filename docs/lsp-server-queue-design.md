@@ -36,24 +36,24 @@ Re-checked from the CoS's facts: LSP is on by default (`lsp.enabled` default tru
 - Coding agents keep using code lookup.
 - At most N language servers run on the machine at once, whatever the folders.
 - A lookup that finds all N in use waits its turn, gets its answer when a slot frees, and the wait is in the log with how long it took.
-- A server held by an idle session does not block a waiting call.
+- A server no session is using does not block a waiting call.
 
 ## Designs considered (design it twice)
 
 Sources: `codebase-design/SKILL.md` and `codebase-design/DESIGN-IT-TWICE.md` in cc-workflows-plugin `.agents/skills/`. Sketched in this note rather than by parallel sub-agents, because the machine is short on memory.
 
-1. **Admission queue inside the daemon's `lsp` module (chosen).** `acquire` already picks or reserves every server slot; it is the one choke point all sessions pass through. Add a machine-wide count of live servers plus pending reservations; when a new server would exceed N, free a slot (stop a lingering server, or detach the longest-idle attached session) or wait FIFO. Depth: high (one call, no new interface for callers). Locality: one module plus a few lines in the connector. Seam: the existing `acquire` call.
+1. **Admission queue inside the daemon's `lsp` module (chosen).** `acquire` already picks or reserves every server slot; it is the one choke point all sessions pass through. Add a machine-wide count of live servers plus pending reservations; when a new server would exceed N, free a slot (stop a lingering server) or wait FIFO. Depth: high (one call, no new interface for callers). Locality: one module plus a few lines in the connector. Seam: the existing `acquire` call.
 2. **Cross-process semaphore in the client (file lock per slot).** Every omp process takes a slot lock before starting a server. Shallow: each process must know about every other's idle state to free slots; duplicates what the daemon already tracks; breaks when a process dies holding a lock. Rejected.
 3. **Share one server across sessions of the same folder, plus a core cap.** Lets two sessions use one server. Measured per-folder peak is 2 (B7), while the machine peak (5–6) comes from different worktrees, so sharing alone would cut little. Changing document-version ownership between sessions is also risky. Rejected for now.
 
 ## Delta
 
-**DELTA-HYPOTHESIS #H:** If the daemon's `acquire` admits at most N servers machine-wide, frees a slot from a lingering server or the longest-idle attached session before making a call wait, and logs every wait, then no more than N language servers run at once and a lookup that finds no slot waits instead of starting a server, which we expect to move:
+**DELTA-HYPOTHESIS #H:** If the daemon's `acquire` admits at most N servers machine-wide, frees a slot from a lingering server before making a call wait, and logs every wait, then no more than N language servers run at once and a lookup that finds no slot waits instead of starting a server, which we expect to move:
 - **memory:** peak language-server memory from 5–6 × ~2 GB (B5, B8) to at most N × ~2 GB;
-- **wall time:** lookup p50 unchanged (0.32 s, B3); extra wait only in the minutes now spent above N (B6), plus 6–8 s reload when a detached session comes back;
+- **wall time:** lookup p50 unchanged (0.32 s, B3); extra wait only in the minutes now spent above N (B6);
 - **wasted calls:** queue-expired calls stay at or near today's timeout count (1/day, B4).
 
-Falsify by: a test daemon with N=2 and three concurrent `acquire`s from three connections: if three servers start, or the third never gets a server after the first lets go, the hypothesis is wrong. In use: if the daemon log shows queue waits that expire on more than 1% of `lsp` calls over a day, N is too low or detaching does not free slots fast enough.
+Falsify by: a test daemon with N=2 and three concurrent `acquire`s from three connections: if three servers start, or the third never gets a server after the first lets go, the hypothesis is wrong. In use: if the daemon log shows queue waits that expire on more than 1% of `lsp` calls over a day, N is too low.
 
 ### Behavior
 
@@ -62,12 +62,11 @@ Falsify by: a test daemon with N=2 and three concurrent `acquire`s from three co
 - **When the limit is hit, in order:**
   1. reuse an available server of the same identity (unchanged);
   2. stop the least recently used lingering server (no session attached);
-  3. detach the longest-idle attached session (no request in flight, no message to or from it for at least 30 s, so a session waiting on pushed diagnostics is not idle); if its server matches the caller's identity, hand it over without a restart, otherwise stop it. The detached client sees its server go away and reconnects through the queue on its next call;
-  4. otherwise wait, first come first served.
-- **What a waiting call sees.** Extra latency of at most 15 s (the daemon's fixed queue wait; the client does not send its own budget, so a call with a shorter timeout gives up on its own first). The wait starts when the request arrives and covers the folder lookup, so a stalled lookup fails within it too. If no slot frees in time, the call fails with a named error, `LspServerQueueTimeoutError`: "All N language servers are in use; waited X s. Try again later." It never falls back to a process-local server (that would bypass the limit).
-- **Log lines** (daemon, via `logger`), the start and wait lines naming the asking session (`session`, `pid`, `connectionId` from the daemon client; requested by the CI judge, since every server's process parent is the shared daemon), the freed and stopped lines naming only the server: `LSP server queue wait` with `{label, cwd, session, pid, connectionId, waitedMs, live, limit, outcome: granted|expired|cancelled}`; `LSP server freed for queue` with `{label, cwd, how: stopped-lingering|detached-idle-session, detachedSession}`; `LSP server started` with `{label, cwd, session, pid, connectionId, serverPid}`; and, for W984, `LSP server stopped` with `{label, cwd, serverPid, reason, livedMs}` on every server exit.
+  3. otherwise wait, first come first served. A session attached to a server keeps it until the session lets go (the client's idle sweep, B10); the queue never takes a server from an attached session.
+- **What a waiting call sees.** Extra latency of at most 15 s (the daemon's fixed queue wait; the client does not send its own budget, so a call with a shorter timeout gives up on its own first). The wait starts when the request arrives and covers the folder lookup, so a stalled lookup fails within it too. A lookup that takes 100 ms or more counts as a wait and is logged even when the grant follows at once. If no slot frees in time, the call fails with a named error, `LspServerQueueTimeoutError`: "All N language servers are in use; waited X s. Try again later." It never falls back to a process-local server (that would bypass the limit).
+- **Log lines** (daemon, via `logger`), the start and wait lines naming the asking session (`session`, `pid`, `connectionId` from the daemon client; requested by the CI judge, since every server's process parent is the shared daemon), the freed and stopped lines naming only the server: `LSP server queue wait` with `{label, cwd, session, pid, connectionId, waitedMs, live, limit, outcome: granted|expired|cancelled}`; `LSP server freed for queue` with `{label, cwd, how: stopped-lingering}`; `LSP server started` with `{label, cwd, session, pid, connectionId, serverPid}`; and, for W984, `LSP server stopped` with `{label, cwd, serverPid, reason, livedMs}` on every server exit.
 
-### Choosing N (estimate from B6, before idle detaching)
+### Choosing N (estimate from B6)
 
 | N | Minutes/day demand would exceed N (120 s / 210 s model) | Servers kept off at the measured peak (≈2.1 GB each, B8) |
 |---|---|---|
@@ -75,7 +74,7 @@ Falsify by: a test daemon with N=2 and three concurrent `acquire`s from three co
 | 3 | 4 / 10 | 2–3 (≈4–6 GB) |
 | 4 | 1 / 5 | 1–2 (≈2–4 GB) |
 
-These are upper bounds on waiting: idle detaching frees most slots without a wait. The value is on USER ask A1 (recommended 3); the code ships with no default limit.
+These are upper bounds on waiting: stopping lingering servers frees some slots without a wait. The value is on USER ask A1 (recommended 3); the code ships with no default limit.
 
 ### W984 (idle servers stay alive)
 
@@ -84,7 +83,7 @@ Not the same code path. Idle release is the client's idle sweep (`lsp/client.ts`
 ## Milestones
 
 1. Design note (this file) and N decided.
-2. Failing tests in `test/daemon/lsp-module.test.ts`: limit holds under concurrent acquires; a waiter gets its server when a slot frees; the wait is logged; an idle session is detached for a waiter; queue expiry raises the named error.
+2. Failing tests in `test/daemon/lsp-module.test.ts`: limit holds under concurrent acquires; a waiter gets its server when a slot frees; the wait is logged; a lingering server is stopped for a waiter; queue expiry raises the named error.
 3. Code in the module and connector, `docs/lsp-config.md` and changelog.
 4. Review on the exact head, then full checks (with a GO from the CI judge).
 5. Pull request against `wesley/dev`, merge packet to the CoS.

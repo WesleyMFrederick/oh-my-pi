@@ -20,8 +20,8 @@ export interface LspConfig {
 	idleTimeoutMs?: number;
 	/**
 	 * Machine-wide cap on shared language servers the omp daemon runs at once. A
-	 * new server past it frees one (lingering, then long-idle) or waits. Unset, zero
-	 * or negative: no limit.
+	 * new server past it stops a lingering one or waits. Unset, zero or negative:
+	 * no limit.
 	 */
 	maxServers?: number;
 	/**

@@ -139,8 +139,6 @@ export interface LspAcquireParams extends LspServerParams {
 	maxServers?: number;
 	/** How long to wait for a slot when the limit is reached; the daemon defaults to 15 s. */
 	waitMs?: number;
-	/** Test-only override of how long an attached session must be idle before it may be detached (30 s). */
-	idleDetachMs?: number;
 }
 
 /** `open` params of an `lsp` unit. */

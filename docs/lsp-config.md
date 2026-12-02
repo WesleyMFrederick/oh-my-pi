@@ -219,10 +219,11 @@ When a session needs a new server and the limit is reached, the daemon, in order
 
 1. reuses a free server of the same kind and project;
 2. stops the least recently used server that no session is attached to;
-3. detaches the session idle longest (no request in progress and no message to or from it for at least 30 seconds) and hands its server over, or stops it when it serves another kind or project;
-4. otherwise waits for a server to free up, up to 15 seconds (counted from the request, including the folder lookup), then fails with `LspServerQueueTimeoutError` instead of starting a private server.
+3. otherwise waits for a server to free up, up to 15 seconds (counted from the request, including the folder lookup), then fails with `LspServerQueueTimeoutError` instead of starting a private server.
 
-A detached session reconnects on its next request. The limit is sent with each request, so the daemon applies the value from the requesting session's configuration. A daemon started before this setting existed ignores it until the omp daemon restarts. Server start and queue wait log lines name the asking session, its process id and connection; the stop and freed-for-queue lines name the server and its folder, not who asked.
+A session keeps its server until it lets go (see the idle timeout above); the daemon never takes a server from an attached session.
+
+The limit is sent with each request, so the daemon applies the value from the requesting session's configuration. A daemon started before this setting existed ignores it until the omp daemon restarts. Server start and queue wait log lines name the asking session, its process id and connection; the stop and freed-for-queue lines name the server and its folder, not who asked.
 
 ### Disable a server for one project, keep it globally
 
