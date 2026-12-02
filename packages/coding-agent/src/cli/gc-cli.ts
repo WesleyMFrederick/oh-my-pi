@@ -29,6 +29,7 @@ import type { Setting } from "../config/registry";
 
 import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
 import { MODEL_CALL_RECORDS_FILE, modelCallRecordsPath } from "../session/model-call-journal";
+import { MODEL_CALL_PIECES_FILE, modelCallPiecesPath } from "../session/model-call-pieces";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import { deleteHistoryRowsForSessions } from "../session/session-db-purge";
@@ -72,6 +73,7 @@ const SESSION_STAGING_GLOB = new Bun.Glob("**/.*.jsonl.*.tmp");
 const ANY_FILE_GLOB = new Bun.Glob("**/*");
 const MODEL_CALL_GLOB = new Bun.Glob(`**/${MODEL_CALL_RECORDS_FILE}`);
 const MODEL_CALL_GZ_GLOB = new Bun.Glob(`**/${MODEL_CALL_RECORDS_FILE}.gz`);
+const MODEL_CALL_PIECES_GLOB = new Bun.Glob(`**/${MODEL_CALL_PIECES_FILE}`);
 const ACTIVE_STATUSES: ReadonlySet<SessionStatus> = new Set(["pending", "interrupted", "unknown"]);
 const DAY_MS = 86_400_000;
 const GC_WRITE_GRACE_MS = 5 * 60_000;
@@ -500,7 +502,7 @@ async function collectReferencedBlobHashes(
 		]) {
 			files.set(normalizePathForComparison(file), file);
 		}
-		for (const glob of [MODEL_CALL_GLOB, MODEL_CALL_GZ_GLOB]) {
+		for (const glob of [MODEL_CALL_GLOB, MODEL_CALL_GZ_GLOB, MODEL_CALL_PIECES_GLOB]) {
 			try {
 				for await (const name of glob.scan(root)) {
 					const file = path.join(root, name);
@@ -517,6 +519,8 @@ async function collectReferencedBlobHashes(
 		if (sidecar) {
 			files.set(normalizePathForComparison(sidecar), sidecar);
 			files.set(normalizePathForComparison(`${sidecar}.gz`), `${sidecar}.gz`);
+			const pieces = modelCallPiecesPath(sidecar);
+			files.set(normalizePathForComparison(pieces), pieces);
 		}
 	}
 

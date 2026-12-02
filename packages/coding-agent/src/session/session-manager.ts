@@ -48,7 +48,8 @@ import {
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
-import { copyModelCallRecords } from "./model-call-journal";
+import { copyModelCallRecords, MODEL_CALL_RECORDS_FILE } from "./model-call-journal";
+import { MODEL_CALL_PIECES_FILE } from "./model-call-pieces";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
@@ -186,39 +187,51 @@ function artifactsDirectoryFor(sessionFile: string | undefined): string | null {
  * Copy a session's artifact directory to another session, matching interactive
  * `/fork`. Never overwrites: a destination file written while the copy runs
  * (a session that already moved and kept working) wins over the source's copy.
- * Failures are logged, never thrown.
+ * The model-call log and its pieces are copied separately, in the order that
+ * keeps every copied row readable. Failures are logged, never thrown.
  */
 export async function copySessionArtifacts(sourceSessionFile: string, destinationSessionFile: string): Promise<void> {
-	// Artifacts sit beside the journal's real name: a session reached through a
-	// symlink keeps them next to the link's target, not next to the link.
-	let realSource = sourceSessionFile;
+	// Start first: it registers before any await, so a continuation's model-call append into the
+	// destination waits for the inherited journal instead of racing it.
+	const records = copyModelCallRecords(sourceSessionFile, destinationSessionFile);
 	try {
-		realSource = await fs.promises.realpath(sourceSessionFile);
-	} catch {}
-	const sourceArtifactsDir = artifactsDirectoryFor(realSource);
-	const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
-	if (!sourceArtifactsDir || !destinationArtifactsDir) return;
-	if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
-	try {
-		if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
-			// Create the destination first and merge into it: Bun's `cp` fails with
-			// EEXIST when another writer (the moved session's artifact manager,
-			// `local://`) creates the directory while the copy is starting.
-			await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
-			await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
-				recursive: true,
-				force: false,
-				errorOnExist: false,
-			});
+		// Artifacts sit beside the journal's real name: a session reached through a
+		// symlink keeps them next to the link's target, not next to the link.
+		let realSource = sourceSessionFile;
+		try {
+			realSource = await fs.promises.realpath(sourceSessionFile);
+		} catch {}
+		const sourceArtifactsDir = artifactsDirectoryFor(realSource);
+		const destinationArtifactsDir = artifactsDirectoryFor(destinationSessionFile);
+		if (!sourceArtifactsDir || !destinationArtifactsDir) return;
+		if (path.resolve(sourceArtifactsDir) === path.resolve(destinationArtifactsDir)) return;
+		const modelCallFiles = new Set(
+			[MODEL_CALL_RECORDS_FILE, MODEL_CALL_PIECES_FILE].map(name => path.resolve(sourceArtifactsDir, name)),
+		);
+		try {
+			if ((await fs.promises.stat(sourceArtifactsDir)).isDirectory()) {
+				// Create the destination first and merge into it: Bun's `cp` fails with
+				// EEXIST when another writer (the moved session's artifact manager,
+				// `local://`) creates the directory while the copy is starting.
+				await fs.promises.mkdir(destinationArtifactsDir, { recursive: true });
+				await fs.promises.cp(sourceArtifactsDir, destinationArtifactsDir, {
+					recursive: true,
+					force: false,
+					errorOnExist: false,
+					filter: source => !modelCallFiles.has(path.resolve(source)),
+				});
+			}
+		} catch (error) {
+			if (!isEnoent(error)) {
+				logger.warn("Failed to copy session artifacts", {
+					sourceArtifactsDir,
+					destinationArtifactsDir,
+					error: toError(error).message,
+				});
+			}
 		}
-	} catch (error) {
-		if (!isEnoent(error)) {
-			logger.warn("Failed to copy session artifacts", {
-				sourceArtifactsDir,
-				destinationArtifactsDir,
-				error: toError(error).message,
-			});
-		}
+	} finally {
+		await records;
 	}
 }
 

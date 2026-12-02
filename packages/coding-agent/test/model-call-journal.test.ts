@@ -4,7 +4,8 @@
  * `omp:model-call` custom entries that never reach the LLM context, and never writes a late
  * call's records into a different session.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -14,12 +15,19 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
 import {
+	copyModelCallRecords,
 	createModelCallJournalStream,
 	type ModelCallJournalData,
 	modelCallRecordsPath,
 	resolveModelCallEntries,
 } from "@oh-my-pi/pi-coding-agent/session/model-call-journal";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	appendModelCallRecord,
+	type ModelCallPieceMissingError,
+	modelCallPiecesPath,
+	readModelCallLog,
+} from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
+import { copySessionArtifacts, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 
@@ -29,6 +37,7 @@ beforeEach(async () => {
 	dir = await fs.mkdtemp(path.join(os.tmpdir(), "model-call-journal-"));
 });
 afterEach(async () => {
+	mock.restore();
 	await Promise.all(managers.splice(0).map(manager => manager.close()));
 	await fs.rm(dir, { recursive: true, force: true });
 });
@@ -62,9 +71,12 @@ function reply(text: string, stopReason: AssistantMessage["stopReason"] = "stop"
 	};
 }
 
+/** Long enough (over the 512-char piece floor) that every journal test runs through the pieces file. */
+const SYSTEM_PROMPT = "You are a careful coding agent working in a large repository. ".repeat(20);
+
 function contextWith(text: string): Context {
 	return {
-		systemPrompt: ["system"],
+		systemPrompt: [SYSTEM_PROMPT],
 		messages: [{ role: "user", content: text, timestamp: 1 }],
 		tools: [
 			{
@@ -115,7 +127,9 @@ describe("createModelCallJournalStream", () => {
 		await (
 			await createModelCallJournalStream(manager, provider({}, reply("seen")))(model, context, undefined)
 		).result();
-		const text = await Bun.file(modelCallRecordsPath(manager.getSessionFile()!)!).text();
+		const sidecar = modelCallRecordsPath(manager.getSessionFile()!)!;
+		// The request context may live in the pieces file, so check both files together.
+		const text = (await Bun.file(sidecar).text()) + (await Bun.file(modelCallPiecesPath(sidecar)).text());
 		expect(text).toContain("blob:sha256:");
 		expect(text).not.toContain(data);
 		const entries = manager.getEntries();
@@ -191,6 +205,12 @@ describe("createModelCallJournalStream", () => {
 		expect(phase(b, "payload")?.payload).toEqual({ body: "p2" });
 		expect(phase(b, "response")?.message?.content).toEqual([{ type: "text", text: "second answer" }]);
 		expect(JSON.stringify(records)).not.toContain("sk-secret");
+		expect(phase(a, "request")?.context?.systemPrompt).toEqual([SYSTEM_PROMPT]);
+		expect(phase(b, "request")?.context?.systemPrompt).toEqual([SYSTEM_PROMPT]);
+		// Both requests repeat the system prompt; the log stores it once, in the pieces file.
+		const sidecar = modelCallRecordsPath(manager.getSessionFile()!)!;
+		expect((await Bun.file(sidecar).text()).includes(SYSTEM_PROMPT)).toBe(false);
+		expect((await Bun.file(modelCallPiecesPath(sidecar)).text()).split(SYSTEM_PROMPT)).toHaveLength(2);
 		expect(reopened.buildSessionContext().messages).toEqual([]);
 		await reopened.close();
 	});
@@ -388,6 +408,197 @@ describe("createModelCallJournalStream", () => {
 		).toEqual(["missing", "missing", "missing"]);
 		expect(resolved.at(-1)).toBe(entries.at(-1));
 		expect(entries[0]?.type === "custom" && entries[0].data).not.toHaveProperty("unavailable");
+	});
+
+	it("a fork copy keeps every copied row readable when the source grows mid-copy", async () => {
+		const sourceLog = modelCallRecordsPath(path.join(dir, "source.jsonl"))!;
+		const destination = path.join(dir, "destination.jsonl");
+		const copied = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of copied) await appendModelCallRecord(sourceLog, row);
+		const late = JSON.stringify({ version: 2, key: "late", context: { messages: ["late".repeat(200)] } });
+		const copyFile = nodeFs.promises.copyFile;
+		let grown = false;
+		// The session keeps journaling between the two file copies.
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			await copyFile(from, to, mode);
+			if (grown) return;
+			grown = true;
+			await appendModelCallRecord(sourceLog, late);
+		});
+
+		await copyModelCallRecords(path.join(dir, "source.jsonl"), destination);
+
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(modelCallRecordsPath(destination)!, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(lines).toEqual(copied);
+		expect(errors).toEqual([]);
+	});
+
+	it("a failed pieces copy leaves no copied log", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		await appendModelCallRecord(
+			modelCallRecordsPath(source)!,
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+		);
+		const destinationLog = modelCallRecordsPath(destination)!;
+		const copyFile = nodeFs.promises.copyFile;
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			if (String(to) === modelCallPiecesPath(destinationLog)) {
+				throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+			}
+			await copyFile(from, to, mode);
+		});
+
+		await copyModelCallRecords(source, destination);
+
+		expect(await Bun.file(destinationLog).exists()).toBe(false);
+	});
+
+	it("a fork never shows the copied log before its pieces", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(modelCallRecordsPath(source)!, row);
+		const destinationLog = modelCallRecordsPath(destination)!;
+		const copyFile = nodeFs.promises.copyFile;
+		const logVisibleDuringPiecesCopy: boolean[] = [];
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			if (String(to) === modelCallPiecesPath(destinationLog)) {
+				logVisibleDuringPiecesCopy.push(await Bun.file(destinationLog).exists());
+			}
+			await copyFile(from, to, mode);
+		});
+
+		await copyModelCallRecords(source, destination);
+
+		expect(logVisibleDuringPiecesCopy).toEqual([false]);
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(destinationLog, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(lines).toEqual(rows);
+		expect(errors).toEqual([]);
+	});
+
+	it("a copy waits for a copy still arriving at its source", async () => {
+		const [a, b, c] = ["a.jsonl", "b.jsonl", "c.jsonl"].map(name => path.join(dir, name)) as [string, string, string];
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(modelCallRecordsPath(a)!, row);
+
+		const intoB = copyModelCallRecords(a, b);
+		await copyModelCallRecords(b, c);
+		await intoB;
+
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(modelCallRecordsPath(c)!, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(lines).toEqual(rows);
+		expect(errors).toEqual([]);
+	});
+
+	it("a continuation append waits for the journal copy started by an artifacts copy", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(modelCallRecordsPath(source)!, row);
+		const manager = createManager();
+
+		// The moved session keeps working while its artifacts copy runs in the background.
+		const artifacts = copySessionArtifacts(source, manager.getSessionFile()!);
+		await (
+			await createModelCallJournalStream(manager, provider({}, reply("continued")))(
+				model,
+				contextWith("continue"),
+				undefined,
+			)
+		).result();
+		await artifacts;
+
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(modelCallRecordsPath(manager.getSessionFile()!)!, {
+				onUnreadable: error => errors.push(error),
+			}),
+		);
+		expect(errors).toEqual([]);
+		expect(lines.slice(0, rows.length)).toEqual(rows);
+		expect(lines.slice(rows.length).map(line => (JSON.parse(line) as ModelCallJournalData).phase)).toEqual([
+			"request",
+			"payload",
+			"response",
+		]);
+	});
+
+	it("a copy never publishes rows beside a stale pieces file", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		const sourceLog = modelCallRecordsPath(source)!;
+		const destinationLog = modelCallRecordsPath(destination)!;
+		await appendModelCallRecord(
+			sourceLog,
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+		);
+		// An earlier copy crashed after its pieces snapshot, before publishing its log.
+		await fs.mkdir(path.dirname(destinationLog), { recursive: true });
+		await fs.copyFile(modelCallPiecesPath(sourceLog), modelCallPiecesPath(destinationLog));
+		await appendModelCallRecord(
+			sourceLog,
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		);
+
+		await copyModelCallRecords(source, destination);
+
+		expect(await Bun.file(destinationLog).exists()).toBe(false);
+	});
+
+	it("copying session artifacts keeps model-call rows readable when the source grows mid-copy", async () => {
+		const source = path.join(dir, "source.jsonl");
+		const destination = path.join(dir, "destination.jsonl");
+		const sourceLog = modelCallRecordsPath(source)!;
+		const rows = [
+			JSON.stringify({ version: 2, key: "a", context: { systemPrompt: [SYSTEM_PROMPT] } }),
+			JSON.stringify({ version: 2, key: "b", context: { messages: ["b".repeat(600)] } }),
+		];
+		for (const row of rows) await appendModelCallRecord(sourceLog, row);
+		await Bun.write(path.join(path.dirname(sourceLog), "local", "note.md"), "artifact");
+		const late = JSON.stringify({ version: 2, key: "late", context: { messages: ["late".repeat(200)] } });
+		const copyFile = nodeFs.promises.copyFile;
+		let grown = false;
+		// The session keeps journaling while its artifacts are copied.
+		spyOn(nodeFs.promises, "copyFile").mockImplementation(async (from, to, mode) => {
+			await copyFile(from, to, mode);
+			if (grown) return;
+			grown = true;
+			await appendModelCallRecord(sourceLog, late);
+		});
+
+		await copySessionArtifacts(source, destination);
+
+		const destinationLog = modelCallRecordsPath(destination)!;
+		const errors: ModelCallPieceMissingError[] = [];
+		const lines = await Array.fromAsync(
+			readModelCallLog(destinationLog, { onUnreadable: error => errors.push(error) }),
+		);
+		expect(errors).toEqual([]);
+		// The late row is copied only when it landed before the log snapshot; either way every row reads back.
+		expect(lines.slice(0, rows.length)).toEqual(rows);
+		expect(lines.slice(rows.length).every(line => line === late)).toBe(true);
+		expect(await Bun.file(path.join(path.dirname(destinationLog), "local", "note.md")).text()).toBe("artifact");
 	});
 
 	it("embeds resolved model-call bodies in standalone HTML exports", async () => {

@@ -16,6 +16,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { MODEL_CALL_RECORDS_FILE, modelCallRecordsPath } from "@oh-my-pi/pi-coding-agent/session/model-call-journal";
+import { appendModelCallRecord } from "@oh-my-pi/pi-coding-agent/session/model-call-pieces";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -188,6 +189,26 @@ describe("runGcCommand blob sweep", () => {
 		await agePath(orphan);
 		const session = await writeSession(root, "project", "sidecar", "complete");
 		await Bun.write(modelCallRecordsPath(session)!, `${JSON.stringify({ data: `blob:sha256:${hash}` })}\n`);
+		const result = await runGcCommand({
+			flags: { agentDir: root, blobs: true, apply: true },
+		});
+		expect(result.blobs?.deleted).toBe(1);
+		expect(await Bun.file(referenced).exists()).toBe(true);
+		expect(await Bun.file(orphan).exists()).toBe(false);
+	});
+
+	test("--apply keeps blobs referenced only by model-call pieces", async () => {
+		const hash = hashFor("pieces-only");
+		const referenced = await writeBlob(root, hash, "pieces-only");
+		const orphan = await writeBlob(root, hashFor("pieces-orphan"), "orphan");
+		await agePath(referenced);
+		await agePath(orphan);
+		const session = await writeSession(root, "project", "pieces", "complete");
+		const sidecar = modelCallRecordsPath(session)!;
+		const content = [{ type: "image", data: `blob:sha256:${hash}`, note: "n".repeat(600) }];
+		await appendModelCallRecord(sidecar, JSON.stringify({ version: 2, key: "k", context: { content } }));
+		// The reference lives only in the pieces file, never in the log row.
+		expect(await Bun.file(sidecar).text()).not.toContain(hash);
 		const result = await runGcCommand({
 			flags: { agentDir: root, blobs: true, apply: true },
 		});
