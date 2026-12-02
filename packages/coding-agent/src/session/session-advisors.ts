@@ -62,6 +62,7 @@ import {
 	type AdvisorSeverity,
 	type AdvisorSyncBacklog,
 	AdvisorTranscriptRecorder,
+	type AdvisorTurnRecovery,
 	advisorTranscriptFilename,
 	buildAdvisorQuarantineSourceText,
 	compareAdvisorNotes,
@@ -104,6 +105,7 @@ import {
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
+import { classifyFallbackCause, extractMinuteThrottleResetMs } from "./fallback-cause";
 import { type CustomMessage, type CustomMessagePayload, isUserAuthoredMessage, isUserTurnInitiator } from "./messages";
 import { journalCompletion } from "./model-usage-journal";
 import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages";
@@ -358,6 +360,7 @@ interface ActiveAdvisor {
 	pendingCoveredTurn: number;
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
+	recoveryRetries: number;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -1686,7 +1689,7 @@ export class SessionAdvisors {
 					await this.#host.emitSessionEvent({
 						type: "retry_fallback_succeeded",
 						model: formatRetryFallbackSelector(advisorRef.agent.state.model, advisorRef.thinkingLevel),
-						role: fallback.role,
+						role: "advisor",
 					});
 				},
 				onTurnAbandoned: () => {
@@ -1744,6 +1747,7 @@ export class SessionAdvisors {
 				reviewOwed: carried?.get(slug)?.reviewOwed ?? false,
 				pendingCoveredTurn: 0,
 				retryFallbackPendingSuccess: false,
+				recoveryRetries: 0,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
@@ -2153,7 +2157,7 @@ export class SessionAdvisors {
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<AdvisorTurnRecovery> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2172,7 +2176,8 @@ export class SessionAdvisors {
 					errorStatus: assistantFailure.errorStatus,
 				})
 			: AIError.classify(error, currentModel.api);
-		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
+		const cause = classifyFallbackCause(assistantFailure ?? ({ errorMessage: message } as AssistantMessage), errorId);
+		if (AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = currentModel.contextWindow ?? 0;
 		const overflowVeto =
@@ -2181,6 +2186,46 @@ export class SessionAdvisors {
 			!AIError.isTextAmbiguousContextOverflow(errorId, assistantFailure, contextWindow);
 		if (overflowVeto) {
 			return false;
+		}
+
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
+		const timedTransient = retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+		const harnessThrottle = cause.origin === "harness" && cause.kind === "rate_limit";
+		const minuteResetMs = harnessThrottle
+			? extractMinuteThrottleResetMs(assistantFailure?.errorClassificationMessage ?? message)
+			: undefined;
+		if (harnessThrottle) {
+			const waitMs = minuteResetMs === undefined ? retryAfterMs : Math.max(retryAfterMs ?? 0, minuteResetMs);
+			if (await this.#waitOutAdvisorProviderBlock(advisor, retrySettings, false, { retryAfterMs: waitMs }, signal)) {
+				advisor.recoveryRetries++;
+				return true;
+			}
+		}
+		const boundedRetry = cause.origin === "unknown" || (cause.origin === "harness" && cause.kind === "abort");
+		if (boundedRetry && retrySettings.enabled && advisor.recoveryRetries < retrySettings.maxRetries) {
+			const delayMs = Math.max(retrySettings.baseDelayMs, retryAfterMs ?? 0);
+			if (retrySettings.maxDelayMs <= 0 || delayMs <= retrySettings.maxDelayMs) {
+				await scheduler.wait(delayMs, { signal });
+				advisor.recoveryRetries++;
+				return true;
+			}
+			// Declining recovery would let the runtime retry outside the configured delay cap.
+			if (cause.origin === "unknown") return "stop";
+		}
+		if (cause.origin === "harness") {
+			this.#host.sessionManager.appendCustomEntry("omp:model-switch-refused", {
+				advisor: advisor.name,
+				model: formatRetryFallbackSelector(currentModel, advisor.thinkingLevel),
+				cause,
+				trigger: "turn",
+				attempt: advisor.recoveryRetries + 1,
+			});
+			// A classified throttle is not exhausted quota. Stop this batch if the
+			// minute wait was declined or the runtime would otherwise latch on the label.
+			return harnessThrottle && (minuteResetMs !== undefined || AIError.isUsageLimit(error))
+				? "drop-throttled-batch"
+				: false;
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
@@ -2193,7 +2238,6 @@ export class SessionAdvisors {
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
 
-		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
 			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
@@ -2227,12 +2271,11 @@ export class SessionAdvisors {
 		// "Codex is at capacity" with Retry-After) clears on its own: wait out the
 		// stated window like the primary retry loop instead of burning the
 		// runtime's three 1s retries and dropping the batch.
-		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+		const timedRateLimit = !usageLimit && timedTransient;
 		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
 
-		const retrySettings = cfgRetry.get(this.#host.settings);
 		// A usage-limit or timed rate-limit error with no sibling credential and no
 		// usable model fallback is not automatically fatal: wait out the block and
 		// retry, mirroring the primary turn-recovery. Only a wait past
@@ -2314,11 +2357,23 @@ export class SessionAdvisors {
 				}
 				advisor.retryFallbackPendingSuccess = true;
 				this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
+				this.#host.sessionManager.appendCustomEntry("omp:advisor-model-switch", {
+					advisor: advisor.name,
+					from: currentSelector,
+					to: selector.raw,
+					cause,
+					trigger: "turn",
+					attempt: advisor.recoveryRetries + 1,
+				});
+				advisor.recoveryRetries = 0;
 				await this.#host.emitSessionEvent({
 					type: "retry_fallback_applied",
 					from: currentSelector,
 					to: selector.raw,
-					role,
+					// The event identifies the actor; retryFallback.role retains the chain owner.
+					role: "advisor",
+					cause,
+					trigger: "turn",
 					reason: `Advisor request failed: ${message}`,
 				});
 				return true;
@@ -2345,14 +2400,15 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.recoveryRetries = 0;
 	}
 
 	/**
 	 * Wait out a transient provider block (usage limit or timed rate limit) and
-	 * signal a retry, or decline. A declined usage limit latches
-	 * {@link AdvisorRuntime}'s quota state; a declined rate limit falls to the
-	 * runtime's generic 3-strike retry, so its spent budget is kept until the
-	 * batch succeeds or is abandoned. See {@link planAdvisorUsageLimitWait} for
+	 * signal a retry, or decline. The caller decides whether a decline latches
+	 * quota, drops the batch, or leaves the runtime its generic retry budget.
+	 * Keep the wait budget until success or abandonment unless quota latches.
+	 * See {@link planAdvisorUsageLimitWait} for
 	 * the wait-vs-decline decision; the wait is abortable via `signal`
 	 * (reset/dispose/session transition).
 	 */

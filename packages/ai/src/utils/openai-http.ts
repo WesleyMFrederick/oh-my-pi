@@ -207,5 +207,23 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	// retry/rotation classifiers and the user both see it (#19300).
 	const zeroLimitHeader = response.status === 429 ? getZeroRateLimitHeader(response.headers) : undefined;
 	if (zeroLimitHeader) message += ` ${AIError.formatZeroAllowanceNotice(zeroLimitHeader)}`;
+	// A 429 can use the same body for a minute throttle and an exhausted daily allowance.
+	if (response.status === 429 && !zeroLimitHeader) {
+		const dailyRemaining = response.headers.get("x-ratelimit-remaining-requests-day")?.trim();
+		if (dailyRemaining === "0") {
+			message += " (RPD limit reached; x-ratelimit-remaining-requests-day: 0)";
+		} else if (
+			dailyRemaining !== undefined &&
+			/^[1-9]\d*$/.test(dailyRemaining) &&
+			response.headers.get("x-ratelimit-remaining-requests")?.trim() === "0"
+		) {
+			const minuteReset = response.headers.get("x-ratelimit-reset-requests")?.trim();
+			const duration = minuteReset && /^(\d+(?:\.\d+)?)(ms|s)?$/.exec(minuteReset);
+			const resetMs = duration ? Math.ceil(Number(duration[1]) * (duration[2] === "ms" ? 1 : 1_000)) : undefined;
+			// Keep minute timing separate from Retry-After: the body can still establish a billing cap.
+			const reset = resetMs !== undefined && Number.isSafeInteger(resetMs) ? `; minute-reset-ms: ${resetMs}` : "";
+			message += ` (x-ratelimit-remaining-requests: 0; x-ratelimit-remaining-requests-day: ${dailyRemaining}${reset})`;
+		}
+	}
 	return new AIError.OpenAIHttpError(message, captured, code);
 }
