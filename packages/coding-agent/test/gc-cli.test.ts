@@ -3263,7 +3263,7 @@ describe("runGcCommand model-call backfill", () => {
 		const result = await runKeeping(keepDir);
 
 		expect(result.modelCalls).toMatchObject({ converted: 0, kept: 0 });
-		expect(result.modelCalls?.errors).toEqual([expect.stringContaining(`${pieces} is a symlink`)]);
+		expect(result.modelCalls?.errors).toEqual([`${pieces}: session contains a symlink; left unchanged`]);
 		expect(await Bun.file(log).bytes()).toEqual(logBefore);
 		expect(await Bun.file(target).bytes()).toEqual(targetBefore);
 		expect((await fs.lstat(pieces)).isSymbolicLink()).toBe(true);
@@ -3302,7 +3302,7 @@ describe("runGcCommand model-call backfill", () => {
 		expect(result.modelCalls?.errors).toEqual([expect.stringContaining(`${notSession}: listed in --only-sessions`)]);
 	});
 
-	test("--only-sessions reports a listed session's symlinked log as skipped", async () => {
+	test("--only-sessions leaves a listed session with a symlinked log unchanged and reports it", async () => {
 		const transcript = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
 		const log = modelCallRecordsPath(transcript)!;
 		const target = path.join(root, "elsewhere.ndjson");
@@ -3316,8 +3316,9 @@ describe("runGcCommand model-call backfill", () => {
 			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
 		});
 
-		expect(result.modelCalls).toMatchObject({ scanned: 1, logs: 0, converted: 0 });
-		expect(result.modelCalls?.errors).toEqual([`${log}: listed in --only-sessions but skipped (symlink)`]);
+		expect(result.modelCalls).toMatchObject({ scanned: 0, logs: 0, converted: 0 });
+		expect(result.modelCalls?.errors).toEqual([`${log}: listed session contains a symlink; left unchanged`]);
+		expect(await Bun.file(target).text()).toBe('{"version":2,"key":"linked"}\n');
 	});
 
 	test("--only-sessions removes leftover scratch dirs only under listed sessions", async () => {
@@ -3340,6 +3341,70 @@ describe("runGcCommand model-call backfill", () => {
 		expect(result.modelCalls).toMatchObject({ leftoverScratchDirs: 1, errors: [] });
 		expect(await fs.exists(listedScratch!)).toBe(false);
 		expect(await fs.exists(otherScratch!)).toBe(true);
+	});
+
+	test("--only-sessions leaves an unlisted session alone when a listed session's artifact dir links to it", async () => {
+		const unlisted = await writeIdleLog("unlisted");
+		const unlistedArtifacts = unlisted.transcript.slice(0, -".jsonl".length);
+		const scratch = path.join(unlistedArtifacts, ".model-calls-backfill-killed");
+		await Bun.write(path.join(scratch, ".omp-backfill-owner"), "");
+		await agePath(scratch);
+		const listed = await writeSession(root, "project", Bun.randomUUIDv7(), "complete");
+		const listedArtifacts = listed.slice(0, -".jsonl".length);
+		await fs.symlink(unlistedArtifacts, listedArtifacts);
+		const before = await Bun.file(unlisted.log).bytes();
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${listed}\n`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ logs: 0, converted: 0, leftoverScratchDirs: 0 });
+		expect(result.modelCalls?.errors).toEqual([
+			`${listedArtifacts}: listed session contains a symlink; left unchanged`,
+		]);
+		expect(await Bun.file(unlisted.log).bytes()).toEqual(before);
+		expect(await fs.exists(scratch)).toBe(true);
+	});
+
+	test("--only-sessions leaves a listed session with a nested symlinked dir unchanged and reports it", async () => {
+		const listed = await writeIdleLog("nested");
+		const listedBefore = await Bun.file(listed.log).bytes();
+		const outside = path.join(root, "outside");
+		const header = { type: "session", version: 3, id: Bun.randomUUIDv7(), timestamp: "2026-01-01T00:00:00.000Z" };
+		await Bun.write(path.join(outside, "0-child.jsonl"), `${JSON.stringify({ ...header, cwd: "/tmp" })}\n`);
+		const childLog = modelCallRecordsPath(path.join(outside, "0-child.jsonl"))!;
+		const childRows = [1, 2].map(turn =>
+			JSON.stringify({ version: 2, key: `n${turn}`, context: { prompt: "Linked child. ".repeat(60), turn } }),
+		);
+		await Bun.write(childLog, `${childRows.join("\n")}\n`);
+		await agePath(childLog);
+		const link = path.join(listed.transcript.slice(0, -".jsonl".length), "linked");
+		await fs.symlink(outside, link);
+		const list = path.join(root, "only.txt");
+		await Bun.write(list, `${listed.transcript}\n`);
+
+		const result = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(result.modelCalls).toMatchObject({ logs: 0, converted: 0 });
+		expect(result.modelCalls?.errors).toEqual([`${link}: listed session contains a symlink; left unchanged`]);
+		expect(await Bun.file(listed.log).bytes()).toEqual(listedBefore);
+		expect(await Bun.file(childLog).text()).toBe(`${childRows.join("\n")}\n`);
+	});
+
+	test("--keep-originals refuses a path under a symlink into the sessions root before creating anything", async () => {
+		const { log } = await writeIdleLog("linkedkeep");
+		const before = await Bun.file(log).bytes();
+		const link = path.join(root, "into-sessions");
+		await fs.symlink(getSessionsDir(root), link);
+
+		await expect(runKeeping(path.join(link, "kept"))).rejects.toThrow(GcOptionError);
+
+		expect(await fs.exists(path.join(getSessionsDir(root), "kept"))).toBe(false);
+		expect(await Bun.file(log).bytes()).toEqual(before);
 	});
 
 	test("--only-sessions and --keep-originals refuse any other phase before archiving anything", async () => {

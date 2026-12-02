@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import type { BigIntStats } from "node:fs";
+import type { BigIntStats, Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
@@ -489,9 +489,20 @@ async function resolveKeepOriginalsDir(dir: string, agentDir: string): Promise<s
 			`--keep-originals: cannot stat the sessions root ${sessionsRoot}: ${errorMessage(error)}`,
 		);
 	}
+	const realRoots = await Promise.all(roots.map(realpathIfPresent));
+	// Resolve the deepest existing ancestor first, so a symlink into a root is refused before mkdir creates there.
+	let ancestor = resolved;
+	while (!(await lstatIfPresent(ancestor)) && path.dirname(ancestor) !== ancestor) ancestor = path.dirname(ancestor);
+	let realAncestor: string;
+	try {
+		realAncestor = await fs.realpath(ancestor);
+	} catch (error) {
+		throw new GcOptionError(`--keep-originals: cannot resolve ${ancestor}: ${errorMessage(error)}`);
+	}
+	const ancestorRoot = realRoots.find(rootDir => isWithin(realAncestor, rootDir));
+	if (ancestorRoot) throw new GcOptionError(`--keep-originals ${resolved} lies inside ${ancestorRoot}`);
 	await fs.mkdir(resolved, { recursive: true });
 	const real = await fs.realpath(resolved);
-	const realRoots = await Promise.all(roots.map(realpathIfPresent));
 	const realRoot = realRoots.find(rootDir => isWithin(real, rootDir));
 	if (realRoot) throw new GcOptionError(`--keep-originals ${resolved} lies inside ${realRoot}`);
 	if ((await fs.stat(real)).dev !== sessionsDev) {
@@ -631,13 +642,48 @@ async function statIfPresent(target: string) {
 	}
 }
 
-async function isSymlink(target: string): Promise<boolean> {
+async function lstatIfPresent(target: string) {
 	try {
-		return (await fs.lstat(target)).isSymbolicLink();
+		return await fs.lstat(target);
 	} catch (error) {
-		if (codeOf(error) === "ENOENT") return false;
+		if (codeOf(error) === "ENOENT") return null;
 		throw error;
 	}
+}
+
+async function isSymlink(target: string): Promise<boolean> {
+	return (await lstatIfPresent(target))?.isSymbolicLink() ?? false;
+}
+
+/**
+ * The first symlink among `transcript`'s path components below `sessionsRoot` or anywhere in its
+ * artifact tree, found with lstat alone (no link is followed); undefined when there is none.
+ */
+async function findSessionSymlink(sessionsRoot: string, transcript: string): Promise<string | undefined> {
+	let current = sessionsRoot;
+	for (const part of path.relative(sessionsRoot, transcript).split(path.sep)) {
+		current = path.join(current, part);
+		if (await isSymlink(current)) return current;
+	}
+	const artifactsDir = sessionArtifactsPath(transcript);
+	if (await isSymlink(artifactsDir)) return artifactsDir;
+	const pending = [artifactsDir];
+	for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
+		let entries: Dirent[];
+		try {
+			entries = await fs.readdir(dir, { withFileTypes: true });
+		} catch (error) {
+			const code = codeOf(error);
+			if (code === "ENOENT" || code === "ENOTDIR") continue;
+			throw error;
+		}
+		for (const entry of entries) {
+			const entryPath = path.join(dir, entry.name);
+			if (entry.isSymbolicLink()) return entryPath;
+			if (entry.isDirectory()) pending.push(entryPath);
+		}
+	}
+	return undefined;
 }
 
 /** Small registry/breadcrumb marker files; a missing file reads as empty. */
@@ -2347,7 +2393,8 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
  * before and again after taking the leases of every session in the tree (a
  * child's lease is its own session id's); the leases are held through the
  * rewrite. A log whose rewrite does not rebuild identical rows is left alone
- * and reported as an error.
+ * and reported as an error. With `--only-sessions` or `--keep-originals`, a session with a symlink
+ * in its path below the sessions root or in its artifact tree is left alone and reported as an error.
  */
 async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string): Promise<ModelCallsGcResult> {
 	const sessionsRoot = getSessionsDir(options.agentDir);
@@ -2393,9 +2440,24 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 			result.listedMissing.push(file);
 			result.errors.push(`${file}: listed in --only-sessions but not a session transcript under ${sessionsRoot}`);
 		}
-		// Only the listed sessions' trees, where their logs' scratch dirs live.
-		scratchRoots = transcripts.map(sessionArtifactsPath);
 	}
+	if (options.onlySessions || options.keepOriginalsDir) {
+		// A symlink anywhere in a session's tree could route a sweep or rewrite into another session's files.
+		const safe: string[] = [];
+		const label = options.onlySessions ? "listed session" : "session";
+		for (const transcript of transcripts) {
+			try {
+				const link = await findSessionSymlink(sessionsRoot, transcript);
+				if (link === undefined) safe.push(transcript);
+				else result.errors.push(`${link}: ${label} contains a symlink; left unchanged`);
+			} catch (error) {
+				result.errors.push(`${transcript}: ${errorMessage(error)}; left unchanged`);
+			}
+		}
+		transcripts = safe;
+	}
+	// Only the listed sessions' trees, where their logs' scratch dirs live.
+	if (options.onlySessions) scratchRoots = transcripts.map(sessionArtifactsPath);
 	result.leftoverScratchDirs = await sweepModelCallBackfillScratch(
 		scratchRoots,
 		options.apply,
@@ -2429,12 +2491,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 			const quiet: Array<{ transcript: string; log: string }> = [];
 			for (const file of files) {
 				const log = modelCallRecordsPath(file);
-				if (!log) continue;
-				if (!present.has(log)) {
-					// The file scan skips symlinks, so a listed session's symlinked log would pass unreported.
-					if (options.onlySessions && (await isSymlink(log))) reportListedSkip(log, "symlink");
-					continue;
-				}
+				if (!log || !present.has(log)) continue;
 				if (await isQuiet(log)) quiet.push({ transcript: file, log });
 				else {
 					result.skippedRecent += 1;
