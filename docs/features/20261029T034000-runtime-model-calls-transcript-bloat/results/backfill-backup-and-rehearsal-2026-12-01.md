@@ -157,3 +157,10 @@ Kept originals live on the Mac mini under `/Users/sf_daddy/w1046-kept/<run folde
 1. Copy the run folder (or one file) back: `/usr/bin/rsync -a "macmini:<run folder>/<path>" <target>`; `-a` keeps the modification time, so gc's 10-minute idle gate treats the file as old.
 2. Check it: `shasum -a 256 <file>` must equal the hash the send verified (or a pre-conversion checksum when one exists).
 3. Put it in place with the session idle: replace that log's converted `model-calls.ndjson` and `model-calls.pieces` with the restored log (and its kept pieces file, if there was one), using the same names without the `@<dev>-<ino>` suffix gc adds. A log with no kept pieces file had none before: delete the converted pieces file.
+
+### Stage 1: restore proof (2026-12-02 12:01–12:04Z, judge GO, nice 10, all measured)
+
+- Send: `send-kept-originals-off-site.sh ~/w1046-real/backup macmini /Users/sf_daddy/w1046-kept` → `done: 182 files, 1593476086 bytes on macmini:/Users/sf_daddy/w1046-kept/20261202T120107Z-14180`, exit 0, 99 s (about 16 MB/s). The local backup folder is now empty, as designed.
+- Restore: `rsync -a` of that run folder into a fresh `/tmp` folder, then `shasum -a 256 -c ~/w1046-real/checksums-before.txt`: 12 of 12 logs OK, transcript OK, exit 0 (88 s).
+- omp reads it: restored session placed in a scratch agent folder; `omp gc --model-calls --agent-dir <scratch> --json` (dry run) → `logs 12, wouldConvert 12, mismatches 0, bytesBefore 1555149059, bytesAfter 63114835, errors []`, exit 0, 12.9 s, 0.90 GB peak; the same figures as the 2026-12-01 real run.
+- Memory pressure 1 throughout. Local free 393 → 394 GB; Mac mini free 126 → 125 GB (`df -g /`). Scratch folders deleted.
