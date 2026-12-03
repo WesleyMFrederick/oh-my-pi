@@ -3,6 +3,7 @@
 # check every file's SHA-256 there, and only then delete each local file.
 #
 # usage: send-kept-originals-off-site.sh <keep dir> <ssh host> <remote dir>
+# Set SEND_BWLIMIT=<KB/s> to cap the copy speed (rsync --bwlimit); unset or 0 means no cap.
 # Each run sends into a new folder <remote dir>/<UTC time>-<pid>, so nothing on the remote is ever
 # overwritten or skipped. Only files with one link are sent: a kept file with more links is still
 # shared with a live log (gc was stopped between linking and swapping) and can still change.
@@ -21,6 +22,10 @@ stop() {
 	echo "STOP: $*" >&2
 	exit 1
 }
+
+if [ -n "${SEND_BWLIMIT:-}" ] && ! [[ $SEND_BWLIMIT =~ ^[0-9]+$ ]]; then
+	stop "SEND_BWLIMIT must be a whole number of KB/s, got $SEND_BWLIMIT"
+fi
 
 [ -d "$keep" ] || stop "$keep is not a folder"
 cd "$keep"
@@ -53,7 +58,7 @@ ssh "$host" "mkdir -p $(printf %q "$remote") && mkdir $(printf %q "$dest")" ||
 qdest=$(printf %q "$dest")
 # macOS /usr/bin/rsync (openrsync) hands the remote path to the remote shell as is, so quote it here.
 # A newer rsync from PATH would quote it again, so pin the system one.
-nice -n 10 /usr/bin/rsync -a --files-from=- ./ "$host:$qdest/" <<<"$list" ||
+nice -n 10 /usr/bin/rsync -a ${SEND_BWLIMIT:+--bwlimit="$SEND_BWLIMIT"} --files-from=- ./ "$host:$qdest/" <<<"$list" ||
 	stop "rsync to $host:$dest failed"
 
 # Hash the same sorted list on both sides; command substitution plus pipefail makes any failure stop.
