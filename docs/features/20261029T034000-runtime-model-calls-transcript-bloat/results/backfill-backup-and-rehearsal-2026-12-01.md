@@ -189,3 +189,56 @@ One chunk at a time, each doing the same three steps as Stage 2: convert with `-
 - Wall time 103 min, including the stops.
 
 **Full run totals (Stages 2 and 3):** 27 chunks, 1,564 logs (the whole frozen list), 86.61 → 3.62 GB, 0 mismatches, 0 errors, 27 of 27 restore samples equal. The originals sit uncompressed on the Mac mini, not compressed as the "After the run" estimate above assumed. The 156.4 GB of excluded logs (live or restorable agents, or recently changed, per the "Full run" table) stay unconverted.
+
+## W1112: batches, Mac mini as temporary holding only (2026-12-02)
+
+The USER asked to convert the rest in batches and use the Mac mini only until each batch is verified.
+
+### Step 0: check the first run's 85 GB before removing it from the Mac mini
+
+Readings before any change (15:00Z): this Mac 464 GB free; Mac mini 42 GB free; `~/w1046-kept` on the mini is 85 GB in 28 run folders.
+
+Session viewer, one converted session per chunk across the first run (CI judge GO, nice 10, one at a time). Every build exited 0; the counts below come from the built view:
+
+| Chunk | Session | Calls shown | Calls with payload missing | Calls with a stored piece missing | Build ms | Peak memory |
+|---|---|---|---|---|---|---|
+| 001 | 01a21e3c-89a9-756e-b0fa-288a286bff27 | 417 | 0 | 0 | 60 (second build; first 5,635) | 179 MB |
+| 007 | 01a1fc1c-0ea2-7322-a0a6-631821243e8c | 514 | 0 | 0 | 6,820 | 522 MB |
+| 013 | 01a1c7a1-abb7-7000-8d1b-c355fe97f16b | 793 | 0 | 0 | 13,053 | 621 MB |
+| 019 | 01a20b30-a665-73dc-925d-b99c1ab42dcf | 464 | 0 | 0 | 1,807 | 333 MB |
+| 024 | 01a1fb43-d1ba-773d-9b14-7e1cf756cead | 685 | 0 | 0 | 10,578 | 680 MB |
+| 026 | 01a1f9bd-ec18-705f-81ad-08969701b941 | 770 | 0 | 0 | 8,445 | 614 MB |
+
+Memory pressure stayed at 1. Raw lines: `~/w1046-full/w1112-viewer.txt`.
+
+**Viewer limit found (not data loss):** the chunk 019 session (an OpenAI Codex session) shows its 464 calls and its system and tools text, but 0 conversation messages. Its payloads use the Responses API field `input`, which the viewer does not read. Rebuilding call 1 by hand from the compact log and its pieces file gives a payload with 11 `input` items, so the content is present. The viewer gap exists for any Codex session, converted or not.
+
+Together with the first run's 27 of 27 restore samples (byte-equal to the pre-conversion SHA-256) and 0 mismatches over 1,564 logs, nothing points to lost data. The USER approved the deletion (ask A4); `~/w1046-kept` was removed and the Mac mini went from 42 GB to 126 GB free.
+
+### Batches 01–11 (2026-12-02 14:53Z – 2026-12-03 04:00Z)
+
+Frozen list: 565 sessions in 11 batches of up to 15 GB (`~/w1112/batches/NN.txt`); 4 sessions (2.9 GB) changed in the last hour were left out. Runner: `/tmp/w1112-batches3.sh` (v2 for 01–09, v3 for 10–11), log `~/w1112/run.log`. Per batch: `omp gc --model-calls --apply --only-sessions <list> --keep-originals <dir>` at nice 10, send the kept originals to the Mac mini and check every SHA-256 there, read back the smallest and largest original and compare to the hash taken before sending, build the batch's median-size session in the session viewer, then delete that batch's Mac mini copy. Each compression ran in a CI judge slot.
+
+| Batch | Converted | Mismatches | Skipped (live or recent) | GB before → after | gc peak GB | Copy s | Viewer session | Calls | Missing |
+|---|---|---|---|---|---|---|---|---|---|
+| 01 | 283 | 0 | 0 | 14.7 → 0.63 | 0.97 | 1,025 | 01a18f1f-8cea-7000-b9a8-76889967510f | 54 | 0 |
+| 02 | 196 | 0 | 3 | 15.8 → 0.69 | 1.02 | 1,192 | 01a232f9-63aa-7084-a41d-a04813e68481 | 164 | 0 |
+| 03 | 207 | 0 | 22 | 13.1 → 0.53 | 1.46 | 937 | 01a2325f-e36a-72cc-8be8-82c543e83b9e | 403 | 0 |
+| 04 | 220 | 0 | 0 | 14.8 → 0.61 | 1.06 | 1,146 | 01a1ff7b-d04c-772b-b9df-ff6cfe4818f0 | 65 | 0 |
+| 05 | 423 | 0 | 0 | 13.8 → 0.66 | 0.95 | 1,507 | 01a2007e-43f5-74b5-8bb6-2de160026556 | 25 | 0 |
+| 06 | 323 | 0 | 0 | 15.0 → 0.66 | 1.20 | 1,542 | 01a2163e-de87-73ac-994f-9b85788615f4 | 19 | 0 |
+| 07 | 290 | 0 | 0 | 11.5 → 0.50 | 1.35 | 1,486 | 01a22522-52a8-7173-bdf7-a5180bae399d | 52 | 0 |
+| 08 | 347 | 0 | 0 | 13.9 → 0.66 | 1.03 | 2,026 | 01a1cb0d-54b5-7000-a644-d6d92fb24648 | 33 | 0 |
+| 09 | 478 | 0 | 0 | 14.9 → 0.65 | 1.01 | 976 | 01a232fc-cbd7-735d-b3d3-73e6dd5ae59e | 158 | 0 |
+| 10 | 384 | 0 | 2 | 14.9 → 0.66 | 1.60 | 884 | 01a234af-dd1b-7048-b864-5b19617978d4 | 46 | 0 |
+| 11 | 280 | 0 | 0 | 5.8 → 0.27 | 1.09 | 345 | 01a1cae8-9f4e-7000-9667-589093b35fd7 | 3 | 0 |
+
+"Missing" counts calls with a missing payload or a missing stored piece in the viewer. All 22 restore samples (two per batch) were byte-equal.
+
+**Totals:** 3,431 logs converted, 148.2 → 6.5 GB, 0 mismatches, 0 failures. 27 logs skipped by gc (25 in live sessions, 2 written in the last 10 minutes; listed in `~/w1112/skipped-by-gc.txt`) plus the 4 sessions left off the frozen list; they stay unconverted and complete. Free disk on this Mac: 463 GB at the start, 553 GB at the end (other work kept writing during the run, so the gain is less than the 141.7 GB saved). The Mac mini ended at 126 GB free, its starting figure; it holds no originals from this work.
+
+**Changes during the run:**
+- After batch 03 the CI judge set a 1.5 GB stop line for gc memory; after batch 10 (1.60 GB, memory pressure stayed 1) the judge said its gate is memory pressure, load and one heavy run at a time, and the line was dropped.
+- From batch 09 on, gc waited for a 1-minute load under 16; from batch 10 on, each compression waited for a CI judge slot through `bun run ci-judge-slot ask`.
+- Batches 10–11: the copy went over the home network (`macmini-lan`, with a logged fallback to Tailscale that never fired) with a 20 MB/s cap (`SEND_BWLIMIT`, commit 15081555), because the Tailscale copy loaded `tailscaled` and the Wi-Fi driver.
+- In batch 11, gc's "bytes before" (5,817,926,747) is 10.6 MB more than the bytes sent (5,807,341,772); gc also counted 10 logs it found already compact ("unchanged") and so did not keep. [INFERENCE: those 10 logs account for the gap.]
