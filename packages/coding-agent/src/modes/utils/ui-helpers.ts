@@ -1429,10 +1429,13 @@ export class UiHelpers {
 		}
 		await this.ctx.withLocalSubmission(
 			message.text,
-			() =>
-				message.mode === "followUp"
-					? this.ctx.session.followUp(message.text, message.images, { onPromptQueued: onQueued })
-					: this.ctx.session.steer(message.text, message.images, { onPromptQueued: onQueued }),
+			async () => {
+				if (message.mode === "followUp") {
+					await this.ctx.session.followUp(message.text, message.images, { onPromptQueued: onQueued });
+				} else {
+					await this.ctx.session.steer(message.text, message.images, { onPromptQueued: onQueued });
+				}
+			},
 			{ imageCount: message.images?.length ?? 0 },
 		);
 	}

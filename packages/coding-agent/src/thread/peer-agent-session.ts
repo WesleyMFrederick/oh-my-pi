@@ -217,7 +217,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("prompt", this, text, options);
 	}
 
-	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void> {
+	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<boolean> {
 		return mainBridge().remote.call("steer", this, text, images, options);
 	}
 

@@ -96,6 +96,7 @@ import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagen
 import type {
 	RpcAbortAndRestoreQueueResult,
 	RpcCommand,
+	RpcConditionalSteerResult,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcExtensionUISelectOptionDetail,
@@ -1429,6 +1430,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			maxFrameBytes: MAX_RPC_FRAME_BYTES,
 			maxReassembledFrameBytes: MAX_RPC_REASSEMBLED_BYTES,
 			supportsBashExcludeFromContext: true,
+			supportsConditionalSteer: true,
 		}),
 	);
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
@@ -1904,7 +1906,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const inputGate = new RpcUserInputGate();
 	type OrderedUserInput = Extract<RpcCommand, { type: "prompt" | "steer" | "follow_up" | "abort_and_prompt" }>;
-	type OrderedInputOutcome = "local" | "cancelled" | "admitted" | "builtin-agent";
+	/** `refused`: a conditional steer found the run not paused waiting solely on background work. */
+	type OrderedInputOutcome = "local" | "cancelled" | "admitted" | "builtin-agent" | "refused";
 	const dispatchOrderedUserInput = (
 		command: OrderedUserInput,
 		ticket: RpcPromptTicket | undefined,
@@ -1914,6 +1917,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			const isCurrent = () =>
 				inputGate.isCurrent(command) && !shutdownState.requested && session.sessionId === sessionId;
 			if (!isCurrent()) return "cancelled";
+			const conditionalSteer = command.type === "steer" && command.onlyWhileAwaitingBackgroundWork === true;
+			// Refuse before input extensions run, so a refused steer has no side effects.
+			if (conditionalSteer && !session.isAwaitingBackgroundWork) return "refused";
 			let text = command.message;
 			let images = command.images;
 			const runner = session.extensionRunner;
@@ -1927,6 +1933,16 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!isCurrent()) return "cancelled";
 			if (!text.trim() && !images?.length) return "local";
 			if (command.type === "steer") {
+				if (conditionalSteer) {
+					// `isCurrent` is re-checked at admission, after image preparation: a session
+					// switch meanwhile must not queue this steer into the replacement session.
+					if (
+						await session.steer(text, images, { onlyWhileAwaitingBackgroundWork: true, isStillValid: isCurrent })
+					) {
+						return "admitted";
+					}
+					return isCurrent() ? "refused" : "cancelled";
+				}
 				await session.steer(text, images);
 				return "admitted";
 			}
@@ -2070,7 +2086,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 			}
 
-			case "steer":
+			case "steer": {
+				const outcome = await dispatchOrderedUserInput(command, undefined);
+				if (command.onlyWhileAwaitingBackgroundWork !== true) return success(id, "steer");
+				let result: RpcConditionalSteerResult;
+				if (outcome === "admitted") result = { queued: true };
+				else if (outcome === "local") result = { queued: false, reason: "handled_locally" };
+				else if (outcome === "cancelled") result = { queued: false, reason: "cancelled" };
+				else result = { queued: false, reason: "not_awaiting_background_work" };
+				return success(id, "steer", result);
+			}
+
 			case "follow_up": {
 				await dispatchOrderedUserInput(command, undefined);
 				return success(id, command.type);

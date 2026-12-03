@@ -148,8 +148,8 @@ export interface AgentSessionHandle {
 	waitForIrcReplies(): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
-	/** Queue a steering message for the next step boundary. */
-	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<void>;
+	/** Queue a steering message for the next step boundary; `false` when a conditional steer was refused. */
+	steer(text: string, images?: ImageContent[], options?: SteerOptions): Promise<boolean>;
 	/** Abort the current operation and wait for the agent to become idle. */
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";

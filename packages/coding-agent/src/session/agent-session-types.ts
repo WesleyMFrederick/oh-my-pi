@@ -548,6 +548,18 @@ export interface SteerOptions {
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
+	/**
+	 * Queue only while the run is paused waiting solely on background work (see
+	 * `AgentSession.isAwaitingBackgroundWork`), checked synchronously at the moment of
+	 * enqueue. Otherwise `steer()` resolves `false` and queues nothing.
+	 */
+	onlyWhileAwaitingBackgroundWork?: boolean;
+	/**
+	 * Re-checked synchronously at the moment of enqueue, after image preparation: when it
+	 * returns `false` (e.g. the caller's session was replaced meanwhile), `steer()` resolves
+	 * `false` and queues nothing.
+	 */
+	isStillValid?: () => boolean;
 }
 
 /** Options for AgentSession.sendUserMessage(). */
