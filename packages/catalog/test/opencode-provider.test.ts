@@ -1430,4 +1430,30 @@ describe("mergePreviousSnapshotModels — static-seed-complete providers", () =>
 
 		expect(merged.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture-provider/kept-fallback-model"]);
 	});
+
+	test("Given a previous snapshot holding antigravity-cli/claude-opus-5-5, When the fetched models lack it, Then it is not merged back", () => {
+		// Given
+		const claudeZombie = buildModel({
+			id: "claude-opus-5-5",
+			name: "Claude Opus 5.5",
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			baseUrl: "https://antigravity.google",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 64_000,
+		});
+
+		// When
+		const merged = mergePreviousSnapshotModels(
+			[],
+			{ "antigravity-cli": { [claudeZombie.id]: claudeZombie } },
+			new Set(),
+		);
+
+		// Then
+		expect(merged).toEqual([]);
+	});
 });

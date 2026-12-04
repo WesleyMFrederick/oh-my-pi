@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed `antigravity-cli` offering Claude Opus 5.5, Claude Sonnet 5.5 and GPT-OSS 120B, which draw on a shared Antigravity quota that returns `RESOURCE_EXHAUSTED` (429) and drops turns; the provider now lists Gemini models only, and a regeneration no longer restores the removed rows from the previous snapshot.
 - Fixed a cold model cache blocking the process for 1 s or more while every provider catalog was persisted, which delayed signal handlers and browser cleanup on exit.
 
 ## [19.0.0] - 2026-11-18
