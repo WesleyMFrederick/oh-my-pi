@@ -98,8 +98,11 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set(["devin", "sambanova", "otari", "mod
  * the host retired (e.g. CoralBricks' GLM 5.3 Flash, 2026-10-07) cannot
  * return as a previous-snapshot zombie. `local` lists exactly the on-device
  * workers this build ships, so a replaced one (Kokoro → Phonon) drops out.
+ * `antigravity-cli` has no discovery; its seed is the curated Gemini-only
+ * roster, so dropped Claude and GPT-OSS rows cannot return as
+ * previous-snapshot zombies.
  */
-const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "local"]);
+const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "local", "antigravity-cli"]);
 
 /**
  * The rows one provider's authored seed (`rules/providers/<id>.kdl`) contributes
