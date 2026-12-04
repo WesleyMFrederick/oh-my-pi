@@ -39,6 +39,13 @@ provider "antigravity-cli" {
 			limits context=1048576 max-tokens=262144
 			supports-tools #true
 		}
+		model "gemini-4-neon" name="Gemini 4 Neon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=262144
+			supports-tools #true
+		}
 		model "gemini-3.8-flash" name="Gemini 3.8 Flash" {
 			reasoning #true
 			input "text" "image"
@@ -59,5 +66,11 @@ provider "antigravity-cli" {
 		thinking-mode "effort"
 		thinking-efforts "low" "medium" "high" "xhigh"
 		thinking-default-level "medium"
+	}
+	// agy 1.5.12 opens a Neon session at high.
+	models "gemini-4-neon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+		thinking-default-level "high"
 	}
 }
