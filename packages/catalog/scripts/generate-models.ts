@@ -102,12 +102,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set(["devin", "sambanova", "otari", "mod
  * roster, so dropped Claude and GPT-OSS rows cannot return as
  * previous-snapshot zombies.
  */
-const STATIC_SEED_COMPLETE_PROVIDERS = new Set([
-	"yolo-auto",
-	"coralbricks",
-	"local",
-	"antigravity-cli",
-]);
+const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "local", "antigravity-cli"]);
 
 /**
  * The rows one provider's authored seed (`rules/providers/<id>.kdl`) contributes
