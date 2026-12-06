@@ -21,6 +21,7 @@
 - Shared language servers now stop 30 seconds after their last session disconnects, down from five minutes, while reconnecting sessions still cancel shutdown.
 - Changed `goal.continuationModes` to default to `["interactive", "rpc"]` so RPC hosts such as Paseo auto-continue active goals.
 - Changed the experimental context notebook's wording (tool description, injected wrapper, near-rollover reminder) to say what the notebook is for: what could not be found again after a rollover, with pointers instead of values for anything a command, file, or the transcript can answer, rewritten when that changes rather than after every step.
+- Changed the `wait`, `task`, `eval`, system-prompt, and workflowz guidance to say never to `wait` on a subagent, helper, or pool you started: in the TUI, RPC, print mode with `async.printWake`, and subagents its result starts your next turn, so with only those left you end your turn. Plain print mode and ACP, which do not deliver results after the turn ends, keep the "completely blocked? call `wait`" guidance.
 
 ### Fixed
 

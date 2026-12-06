@@ -622,6 +622,8 @@ export interface BuildSystemPromptOptions {
 	includeWorkspaceTree?: boolean;
 	/** Whether Mermaid fenced blocks render as terminal ASCII diagrams. Default: true */
 	renderMermaid?: boolean;
+	/** Whether a background job's result starts a new turn after the current turn ends, so the prompt says to end the turn instead of waiting on subagents. Default: false */
+	turnEndDelivers?: boolean;
 	/** Whether the reader's UI draws ```svg fences as themed images, so the prompt invites figures. Default: false */
 	renderSvg?: boolean;
 	/** Whether the reader's UI draws `<img>` pictures and `<iframe>` page screenshots, so the prompt offers them. Default: false */
@@ -766,6 +768,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		personality = "default",
 		includeWorkspaceTree = false,
 		renderMermaid = true,
+		turnEndDelivers = false,
 		renderSvg = false,
 		renderEmbeds = false,
 		autoGraph = false,
@@ -1150,6 +1153,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		computerEnabled: evalPreludes.some(prelude => prelude.name === "computer"),
 		includeWorkspaceTree,
 		renderMermaid,
+		turnEndDelivers,
 		renderSvg,
 		renderEmbeds,
 		autoGraph,

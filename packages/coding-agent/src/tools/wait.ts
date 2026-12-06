@@ -327,6 +327,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 		this.#endTurn = session.tuiTranscript === true;
 		this.description = prompt.render(waitDescription, {
 			endTurn: this.#endTurn,
+			turnEndDelivers: session.turnEndDelivers === true,
 			subagent: (session.taskDepth ?? 0) > 0,
 			longest: formatDuration(WAIT_LADDER_MS[WAIT_TOP_RUNG]),
 		});

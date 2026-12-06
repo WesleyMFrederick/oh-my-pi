@@ -1305,6 +1305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	#agentKind: "main" | "sub" = "main";
 	#scoutAllowedBySpawnPolicy = true;
+	#turnEndDelivers = false;
 	#providerSessionId: string | undefined;
 	#freshProviderSessionId: string | undefined;
 	/** OAuth account pools enforced on this session's key lookups; lifted on dispose. */
@@ -2880,6 +2881,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// same buffering contract print mode declares via setTextOutputCommitted.
 		this.#textOutputCommitted = this.#agentKind === "main";
 		this.#scoutAllowedBySpawnPolicy = config.scoutAllowedBySpawnPolicy ?? true;
+		this.#turnEndDelivers = config.turnEndDelivers === true;
 		this.#ircAwaitingAssignment = config.awaitingAssignment === true;
 		this.#providerSessionId = config.providerSessionId;
 		this.#accountPoolScope = config.accountPoolScope;
@@ -9116,6 +9118,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				js: cfgEvalJs.get(this.settings),
 				freshAgents: cfgEvalWorkpoolFreshAgents.get(this.settings),
 				perCallModel: perCallModelEnabled(this.settings, "eval"),
+				turnEndDelivers: this.#turnEndDelivers,
 			};
 			// A notice whose contract needs an inactive tool would demand an
 			// unavailable capability; skip it rather than mislead the model.

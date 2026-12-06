@@ -34,6 +34,8 @@ export interface MagicKeywordContext {
 	freshAgents: boolean;
 	/** `task.perCallModel` admits `model` on eval `agent()`/`workpool()` (`eval` or `on`). */
 	perCallModel: boolean;
+	/** A pool's result starts a new turn after the turn ends, so the notice says to end the turn instead of `wait`. */
+	turnEndDelivers: boolean;
 }
 
 /** One magic keyword: trigger word, gradient, settings copy, and the notice it injects. */
@@ -79,12 +81,22 @@ export function renderWorkflowNotice({
 	js,
 	freshAgents,
 	perCallModel,
+	turnEndDelivers,
 }: Pick<
 	MagicKeywordContext,
-	"taskBatch" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel"
+	"taskBatch" | "scoutAvailable" | "evalTools" | "py" | "js" | "freshAgents" | "perCallModel" | "turnEndDelivers"
 >): string {
 	return prompt
-		.render(workflowNotice, { taskBatch, scoutAvailable, evalTools, py, js, freshAgents, perCallModel })
+		.render(workflowNotice, {
+			taskBatch,
+			scoutAvailable,
+			evalTools,
+			py,
+			js,
+			freshAgents,
+			perCallModel,
+			turnEndDelivers,
+		})
 		.trim();
 }
 

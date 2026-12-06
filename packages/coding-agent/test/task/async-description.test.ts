@@ -7,14 +7,15 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 afterEach(() => vi.restoreAllMocks());
 
-it("updates async guidance when wait or background execution availability changes", async () => {
+it("updates async guidance when wait, turn-end delivery, or background execution availability changes", async () => {
 	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 	const settings = Settings.isolated({ "async.enabled": true });
 	let waitActive = true;
-	const tool = await TaskTool.create({
+	const session = {
 		cwd: "/tmp/task-async-description",
 		hasUI: false,
 		settings,
+		turnEndDelivers: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		isToolActive: (name: string) => name !== "wait" || waitActive,

@@ -212,6 +212,18 @@ describe("wait", () => {
 		build.resolve("done");
 	});
 
+	test("only sessions whose results start the next turn are told never to wait on helpers", () => {
+		// RPC hosts (Paseo) deliver results after the turn ends, so they end the turn on helpers.
+		const rpc = new WaitTool(session(undefined, "Main", false, { turnEndDelivers: true }));
+		expect(rpc.description).toContain("NEVER wait on a subagent/helper you started");
+		expect(rpc.description).toContain("Only subagents/helpers left? End your turn");
+		// Plain print mode cancels jobs at turn end: keep the old blocked-then-wait guidance.
+		const print = new WaitTool(session(undefined, "Main", false, { turnEndDelivers: false }));
+		expect(print.description).not.toContain("NEVER wait on a subagent/helper");
+		expect(print.description).not.toContain("End your turn");
+		expect(print.description).toContain("A wait returned with nothing new");
+	});
+
 	test("labels a job that finished during the wait as delivered by it", async () => {
 		// The job settles mid-wait, so this call is what hands the result over.
 		// The old wording ("not auto-delivered; recovered by this snapshot") read
