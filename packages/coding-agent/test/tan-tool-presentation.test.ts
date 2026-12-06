@@ -60,6 +60,7 @@ describe("/tan prompt-cache tool presentation", () => {
 					toolNames: parent.getEnabledToolNames(),
 					mountedToolNames: parent.getMountedXdevToolNames(),
 					advertiseHeadlessAsk: parent.getActiveToolNames().includes("ask"),
+					turnEndDelivers: parent.turnEndDelivers,
 					parentTaskPrefix: "Tan-fixture",
 					sessionManager: SessionManager.inMemory(cwd),
 				});

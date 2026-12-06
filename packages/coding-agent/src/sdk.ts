@@ -1053,7 +1053,8 @@ export interface CreateAgentSessionOptions {
 	 * A background job's result starts a new turn after the turn that started it ends, so
 	 * prompts tell the agent to end its turn instead of waiting on helpers. The TUI, RPC, and
 	 * print mode with `async.printWake` set this; plain print mode (which cancels the jobs at
-	 * exit) and ACP do not. Subagents always deliver. Default: false.
+	 * exit) and ACP do not. Default: false for top-level sessions, true for subagents. A /tan
+	 * fork passes its parent's value so both advertise the same tool text.
 	 */
 	turnEndDelivers?: boolean;
 	/**
@@ -2514,8 +2515,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
 	// Subagents' runs, the TUI, RPC, and print mode with `async.printWake` deliver a job's result
-	// as a new turn after the turn that started it ends; plain print mode and ACP do not.
-	const turnEndDelivers = options.turnEndDelivers === true || isSubagentSession;
+	// as a new turn after the turn that started it ends; plain print mode and ACP do not. An
+	// explicit value wins: a /tan fork passes its parent's so the prompt cache sees the same tools.
+	const turnEndDelivers = options.turnEndDelivers ?? isSubagentSession;
 	const resolvedAgentName = (options.agentName ?? agentKind).trim().toLowerCase();
 
 	// Discover rules and bucket them in one pass to avoid repeated scans over large rule sets.

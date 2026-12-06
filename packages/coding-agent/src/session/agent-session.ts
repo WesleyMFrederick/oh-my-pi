@@ -3649,6 +3649,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return resolveWebsocketPreference(this.settings, this.model);
 	}
 
+	/** Whether a background job's result starts a new turn after the current turn ends. */
+	get turnEndDelivers(): boolean {
+		return this.#turnEndDelivers;
+	}
+
 	getHindsightSessionState(): HindsightSessionState | undefined {
 		return this.#hindsightSessionState;
 	}
