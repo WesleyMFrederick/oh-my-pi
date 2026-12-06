@@ -206,8 +206,16 @@ function findIdentitySplit(scope: UnitScope, server: LspServerParams): LspIdenti
 	return closest;
 }
 
-/** Acquires still resolving their cwd, by connection id; `disconnected` marks them gone so they reserve nothing. */
-const pendingAcquires = new Map<string, Set<{ gone: boolean }>>();
+/** An acquire still resolving its cwd; `disconnected` marks it gone and settles it at once, so it reserves nothing. */
+interface PendingAcquire {
+	gone: boolean;
+	disconnected: PromiseWithResolvers<void>;
+}
+
+/** Acquires still resolving their cwd, by connection id. */
+const pendingAcquires = new Map<string, Set<PendingAcquire>>();
+
+const DISCONNECTED = Symbol("disconnected");
 
 function slotKey(scope: UnitScope, key: string): string {
 	return `${scopeKey(scope)}\0${key}`;
@@ -1021,16 +1029,20 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 	if (server.maxServers !== undefined && server.maxServers > 0) {
 		return acquireLimited(server, server.maxServers, client);
 	}
-	const pending = { gone: false };
+	const pending: PendingAcquire = { gone: false, disconnected: Promise.withResolvers<void>() };
 	let connectionAcquires = pendingAcquires.get(client.connectionId);
 	if (!connectionAcquires) {
 		connectionAcquires = new Set();
 		pendingAcquires.set(client.connectionId, connectionAcquires);
 	}
 	connectionAcquires.add(pending);
-	let dir: string;
+	let dir: string | typeof DISCONNECTED;
 	try {
-		dir = await canonicalDir(server.cwd);
+		// Race the lookup: a stalled cwd lookup must not keep a disconnected client's acquire pending.
+		dir = await Promise.race([
+			canonicalDir(server.cwd),
+			pending.disconnected.promise.then((): typeof DISCONNECTED => DISCONNECTED),
+		]);
 	} finally {
 		connectionAcquires.delete(pending);
 		if (connectionAcquires.size === 0 && pendingAcquires.get(client.connectionId) === connectionAcquires) {
@@ -1038,7 +1050,7 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 		}
 	}
 	// `disconnected` already ran for this client: a reservation now would hold the key until it expires.
-	if (pending.gone) throw new Error("lsp acquire: client disconnected");
+	if (dir === DISCONNECTED || pending.gone) throw new Error("lsp acquire: client disconnected");
 	const scope = projectScope(dir);
 	const inputs = identityInputs(server);
 	const identity = muxServerKey(server);
@@ -1363,7 +1375,10 @@ export const lspModule: DaemonModule = {
 		);
 	},
 	disconnected(client) {
-		for (const pending of pendingAcquires.get(client.connectionId) ?? []) pending.gone = true;
+		for (const pending of pendingAcquires.get(client.connectionId) ?? []) {
+			pending.gone = true;
+			pending.disconnected.resolve();
+		}
 		pendingAcquires.delete(client.connectionId);
 		// Every cancel and release pumps; held as if pumping so the queue is pumped once after all of this
 		// client's waiters are gone: a dead waiter must not stop a lingering server a live one behind it could reuse.

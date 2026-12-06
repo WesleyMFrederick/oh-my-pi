@@ -794,6 +794,27 @@ describe("lsp server queue order", () => {
 		await expect(third).rejects.toThrow("client disconnected");
 	}, 5_000);
 
+	test("with no server limit, a client disconnecting during a stalled cwd lookup fails its acquire at once", async () => {
+		const gone = moduleClient("gone");
+		stall = { dir: path.join(cwd, "stalled"), lookup: Promise.withResolvers<string>() };
+		let settled = false;
+		const abandoned = acquireIn(gone, { ...server("a"), cwd: stall.dir }, { maxServers: 0 });
+		abandoned.then(
+			() => {
+				settled = true;
+			},
+			() => {
+				settled = true;
+			},
+		);
+
+		lspModule.disconnected?.(gone);
+		await drain();
+		// Checked synchronously, so a regression that waits for the lookup fails instead of hanging.
+		expect(settled).toBe(true);
+		await expect(abandoned).rejects.toThrow("client disconnected");
+	}, 5_000);
+
 	test("a disconnecting client's waiters all leave before the queue moves, so a live waiter behind them reuses the lingering server", async () => {
 		const a = await startServer(moduleClient("a"), server("a"));
 		await startServer(moduleClient("b"), server("b"));
