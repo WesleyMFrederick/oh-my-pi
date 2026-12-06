@@ -2,14 +2,20 @@
 // driven as a local subprocess over the Agent Client Protocol.
 
 provider "antigravity-cli" {
-	// `gemini-4-carbon` is the model `agy acp` selects for a new session.
+	// `gemini-4-carbon` is the bundled default. Rosters vary by account: `agy acp`
+	// 1.5.12 advertises `gemini-4-carbon-disabled` on accounts that no longer
+	// offer Carbon, and those sessions open on Neon instead.
 	default-model "gemini-4-carbon"
 	// ACP exposes model/effort selection, but no per-request output-token cap.
 	preserves-max-output-tokens #false
 	// agy executes its control tools internally alongside the IDE MCP tools.
 	requires-native-tools #true
+	// Every row carries a zero rate card because plan quota covers the request,
+	// so an undeclared zero would render as `free` pricing. These models are
+	// included in the signed-in plan instead.
+	pricing-status "included"
 
-	// The Gemini models `agy acp` 1.5.9 advertises in `session/new` config
+	// The Gemini models `agy acp` 1.5.12 advertises in `session/new` config
 	// options. Gemini only: agy's Claude and GPT-OSS entries draw on a shared
 	// Antigravity quota that returns RESOURCE_EXHAUSTED (429) and drops turns,
 	// so Claude runs through the `anthropic` provider instead. Orchestrators
@@ -55,7 +61,7 @@ provider "antigravity-cli" {
 		}
 	}
 
-	// Each model's `thought_level` values in `agy acp` 1.5.9; they outrank the
+	// Each model's `thought_level` values in `agy acp` 1.5.12; they outrank the
 	// lineage ladders, which add levels this wire cannot select.
 	models "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash" {
 		thinking-mode "effort"
@@ -67,7 +73,7 @@ provider "antigravity-cli" {
 		thinking-efforts "low" "medium" "high" "xhigh"
 		thinking-default-level "medium"
 	}
-	// agy 1.5.12 opens a Neon session at high.
+	// Unlike its siblings, agy 1.5.12 opens a Neon session at `high`.
 	models "gemini-4-neon" {
 		thinking-mode "effort"
 		thinking-efforts "low" "medium" "high" "xhigh"

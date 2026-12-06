@@ -9,6 +9,7 @@ use gix::bstr::ByteSlice;
 
 use super::{
 	GitRepo,
+	filter::WorktreeFilter,
 	open::{load_index_or_empty, status_with_fresh_index},
 };
 use crate::{
@@ -150,7 +151,7 @@ impl GitRepo {
 			let id = reference
 				.peel_to_id()
 				.map_err(|err| Error::backend("git tags", err))?;
-			if id.to_string() == target
+			if id == target
 				&& let Some(name) = reference
 					.name()
 					.as_bstr()
@@ -252,6 +253,20 @@ impl GitRepo {
 		{
 			if git_dir.join(marker).exists() {
 				return Ok(Some(kind));
+			}
+		}
+		if let Ok(todo) = std::fs::read_to_string(git_dir.join("sequencer/todo")) {
+			for line in todo.lines().map(str::trim) {
+				if line.is_empty() || line.starts_with('#') {
+					continue;
+				}
+				if line.starts_with("revert ") {
+					return Ok(Some("revert"));
+				}
+				if line.starts_with("pick ") {
+					return Ok(Some("cherry-pick"));
+				}
+				break;
 			}
 		}
 		if self.is_reftable() {
@@ -470,6 +485,36 @@ impl GitRepo {
 		Ok(config.string(key).is_some())
 	}
 
+	/// Whether the repository's common git directory is configured as bare
+	/// (`core.bare = true`), resolving repository-local includes and
+	/// `config.worktree` without global/system configuration or environment
+	/// overrides. Never invokes git.
+	pub fn is_common_repo_bare(&self) -> Result<bool> {
+		let common_dir = &self.info().common_dir;
+		let Some(config) = load_local_config(common_dir.join("config"), common_dir)? else {
+			return Ok(common_dir.file_name().is_none_or(|n| n != ".git"));
+		};
+		let wt_has_worktree = if matches!(config.boolean("extensions.worktreeConfig"), Ok(Some(true)))
+			&& let Some(wt) = load_local_config(common_dir.join("config.worktree"), common_dir)?
+		{
+			match wt.boolean("core.bare") {
+				Ok(Some(bare)) => return Ok(bare),
+				Err(err) => return Err(Error::backend("git config", err)),
+				Ok(None) => {},
+			}
+			wt.string("core.worktree").is_some()
+		} else {
+			false
+		};
+		match config.boolean("core.bare") {
+			Ok(Some(bare)) => Ok(bare),
+			Err(err) => Err(Error::backend("git config", err)),
+			Ok(None) => Ok(!wt_has_worktree
+				&& config.string("core.worktree").is_none()
+				&& common_dir.file_name().is_none_or(|n| n != ".git")),
+		}
+	}
+
 	/// Read a scalar git config value.
 	pub fn config_get(&self, key: &str) -> Result<Option<String>> {
 		if self.is_reftable() {
@@ -679,11 +724,10 @@ impl GitRepo {
 			.rev_parse_single(b)
 			.map_err(|err| Error::backend("git merge-base", err))?
 			.detach();
-		match repo.merge_base(a_id, b_id) {
-			Ok(id) => Ok(Some(id.detach().to_string())),
-			Err(gix::repository::merge_base::Error::NotFound { .. }) => Ok(None),
-			Err(err) => Err(Error::backend("git merge-base", err)),
-		}
+		repo
+			.merge_base(a_id, b_id)
+			.map(|id| id.map(|id| id.detach().to_string()))
+			.map_err(|err| Error::backend("git merge-base", err))
 	}
 
 	/// List commits touching `file`, newest first.
@@ -988,6 +1032,99 @@ impl GitRepo {
 		))
 	}
 
+	/// Whether a change of repo-relative `path` (`/`-separated) from `before`
+	/// to `after` (`None`: no file) is exactly what HEAD's latest move did to
+	/// it, as `checkout`, `switch`, `reset`, `merge`, `pull`, `clone` and
+	/// `worktree add` record it in HEAD's reflog:
+	/// - `before` is the blob the previous HEAD recorded there, or no file where
+	///   it recorded none (a new HEAD has no previous one);
+	/// - `after` is the blob HEAD records, or, for a deletion, neither HEAD nor
+	///   the index has the path.
+	///
+	/// A latest entry made by a commit never matches, so content written and
+	/// committed in one run counts as a change. Restoring HEAD's content over
+	/// uncommitted work (`git checkout -- path`, `git reset --hard`, an edit)
+	/// replaces content no previous HEAD recorded, so it counts too. Content
+	/// is compared as `git add` would stage it (clean filters, line endings).
+	/// `false` without a HEAD reflog, for an unborn HEAD, and for reftable
+	/// repositories, which cannot be read in-process.
+	///
+	/// # Errors
+	///
+	/// Fails when the repository, the HEAD reflog, a commit or tree, the
+	/// index, or a clean filter cannot be read.
+	pub fn checked_out(
+		&self,
+		path: &str,
+		before: Option<&[u8]>,
+		after: Option<&[u8]>,
+	) -> Result<bool> {
+		const OP: &str = "git ls-tree";
+		if self.is_reftable() {
+			return Ok(false);
+		}
+		let repo = self.gix()?;
+		let mut head = repo.head().map_err(|e| Error::backend(OP, e))?;
+		if head.is_unborn() {
+			return Ok(false);
+		}
+		let latest = match head.log_iter().rev() {
+			Ok(Some(mut lines)) => lines
+				.next()
+				.transpose()
+				.map_err(|e| Error::backend(OP, e))?,
+			Ok(None) => None,
+			Err(e) => return Err(Error::backend(OP, e)),
+		};
+		let Some(latest) = latest else {
+			return Ok(false);
+		};
+		if latest.message.starts_with(b"commit") {
+			return Ok(false);
+		}
+		let blob_at = |tree: &gix::Tree<'_>| -> Result<Option<gix::ObjectId>> {
+			Ok(tree
+				.lookup_entry_by_path(path)
+				.map_err(|e| Error::backend(OP, e))?
+				.filter(|entry| entry.mode().is_blob())
+				.map(|entry| entry.object_id()))
+		};
+		let tree_of = |id: gix::ObjectId| {
+			repo
+				.find_commit(id)
+				.map_err(|e| Error::backend(OP, e))?
+				.tree()
+				.map_err(|e| Error::backend(OP, e))
+		};
+		let previous = if latest.previous_oid.is_null() {
+			None
+		} else {
+			blob_at(&tree_of(latest.previous_oid)?)?
+		};
+		let replaced = match (before, previous) {
+			(None, None) => true,
+			(Some(data), Some(id)) => staged_blob_is(&repo, path, data, |staged| staged == id)?,
+			_ => false,
+		};
+		if !replaced {
+			return Ok(false);
+		}
+		let current = blob_at(
+			&head
+				.peel_to_commit()
+				.map_err(|e| Error::backend(OP, e))?
+				.tree()
+				.map_err(|e| Error::backend(OP, e))?,
+		)?;
+		match (after, current) {
+			(Some(data), Some(id)) => staged_blob_is(&repo, path, data, |staged| staged == id),
+			(None, None) => Ok(load_index_or_empty(&repo, OP)?
+				.entry_by_path(path.as_bytes().as_bstr())
+				.is_none()),
+			_ => Ok(false),
+		}
+	}
+
 	/// Resolve Git LFS's local object directory.
 	pub fn lfs_media_dir(&self) -> Result<Option<PathBuf>> {
 		let base = self.info().common_dir.clone();
@@ -1088,6 +1225,27 @@ impl GitRepo {
 			})
 			.collect()
 	}
+}
+
+/// Whether `matches` accepts the blob id of worktree `data` at `path`. Content
+/// Git wrote without conversion matches byte for byte; only a miss pays for
+/// the clean pipeline.
+fn staged_blob_is(
+	repo: &gix::Repository,
+	path: &str,
+	data: &[u8],
+	matches: impl Fn(gix::ObjectId) -> bool,
+) -> Result<bool> {
+	const OP: &str = "git hash-object";
+	let blob_id = |data: &[u8]| {
+		gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, data)
+			.map_err(|e| Error::backend(OP, e))
+	};
+	if matches(blob_id(data)?) {
+		return Ok(true);
+	}
+	let staged = WorktreeFilter::renormalizing(repo, OP)?.worktree_to_git(path, data.to_vec())?;
+	Ok(matches(blob_id(&staged)?))
 }
 
 fn nonempty(value: &str) -> Option<String> {
@@ -1305,9 +1463,7 @@ fn parse_worktree_cli(raw: &str) -> Vec<WorktreeEntry> {
 	}
 	out
 }
-fn commit_subject(
-	commit: &gix::Commit<'_>,
-) -> std::result::Result<String, gix::object::commit::Error> {
+fn commit_subject(commit: &gix::Commit<'_>) -> gix::Result<String> {
 	Ok(commit
 		.message()?
 		.title
@@ -1381,6 +1537,52 @@ fn cap_bytes(mut bytes: Vec<u8>, max: Option<usize>) -> ShowResult {
 	ShowResult { bytes, truncated }
 }
 
+/// Load a repository-local git config file (`config` or `config.worktree`)
+/// and resolve its `[include]` / `[includeIf]` directives without loading
+/// global/system config or environment overrides.
+fn load_local_config(
+	path: std::path::PathBuf,
+	common_dir: &Path,
+) -> Result<Option<gix::config::File>> {
+	match std::fs::metadata(&path) {
+		Ok(_) => {},
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(Error::backend("git config", err)),
+	}
+	let mut config = gix::config::File::from_path_no_includes(path, gix::config::Source::Local)
+		.map_err(|e| Error::backend("git config", e))?;
+	let home_dir = std::env::var_os("HOME")
+		.or_else(|| std::env::var_os("USERPROFILE"))
+		.map(std::path::PathBuf::from);
+	let head_ref = std::fs::read_to_string(common_dir.join("HEAD"))
+		.ok()
+		.and_then(|head| {
+			head
+				.trim()
+				.strip_prefix("ref:")
+				.map(str::trim)
+				.map(str::to_owned)
+		})
+		.and_then(|target| gix::refs::FullName::try_from(target).ok());
+	let interpolate = gix::config::path::interpolate::Context {
+		git_install_dir: None,
+		home_dir:        home_dir.as_deref(),
+		home_for_user:   Some(gix::config::path::interpolate::home_for_user),
+	};
+	let conditional = gix::config::file::includes::conditional::Context {
+		git_dir:     Some(common_dir),
+		branch_name: head_ref.as_ref().map(gix::refs::FullName::as_ref),
+	};
+	let options = gix::config::file::init::Options {
+		includes: gix::config::file::includes::Options::follow(interpolate, conditional).strict(),
+		..Default::default()
+	};
+	config
+		.resolve_includes(options)
+		.map_err(|e| Error::backend("git config", e))?;
+	Ok(Some(config))
+}
+
 #[cfg(test)]
 mod tests {
 	use std::{fs, process::Command};
@@ -1419,6 +1621,44 @@ mod tests {
 	}
 
 	#[test]
+	fn checked_out_matches_only_what_heads_latest_move_wrote() -> TestResult {
+		let (dir, repo) = repo()?;
+		let root = dir.path();
+		commit(root, "f.txt", "one\n", "one")?;
+		commit(root, "gone.txt", "gone\n", "gone")?;
+		commit(root, "f.txt", "two\n", "two")?;
+		let one = Some(b"one\n".as_slice());
+		let two = Some(b"two\n".as_slice());
+
+		// A commit wrote f.txt: content written and committed in one run is a
+		// change.
+		assert!(!repo.checked_out("f.txt", one, two)?);
+
+		// A checkout rewrote f.txt and removed gone.txt, exactly as the move did.
+		git(root, &["checkout", "-q", "--detach", "HEAD~2"])?;
+		assert!(repo.checked_out("f.txt", two, one)?);
+		assert!(repo.checked_out("gone.txt", Some(b"gone\n"), None)?);
+		// Restoring HEAD's content over other content is not what the move did.
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+		// Deleting an untracked file is never Git's.
+		assert!(!repo.checked_out("draft.txt", Some(b"gone\n"), None)?);
+
+		// `reset --hard` over uncommitted work does not move HEAD: the discard
+		// counts.
+		git(root, &["reset", "-q", "--hard"])?;
+		assert!(!repo.checked_out("f.txt", Some(b"uncommitted\n"), one)?);
+
+		// A new worktree's files are its HEAD's, created where no previous HEAD
+		// was.
+		let added = root.join("added");
+		git(root, &["worktree", "add", "-q", "--detach", "added", "main"])?;
+		let worktree = GitRepo::require(&added)?;
+		assert!(worktree.checked_out("f.txt", None, two)?);
+		assert!(!worktree.checked_out("f.txt", None, one)?);
+		Ok(())
+	}
+
+	#[test]
 	fn operation_kind_names_state_files_and_distinguishes_am_from_rebase() -> TestResult {
 		let (_dir, repo) = repo()?;
 		let git_dir = &repo.info().git_dir;
@@ -1447,6 +1687,17 @@ mod tests {
 		fs::write(git_dir.join("REBASE_HEAD"), "")?;
 		assert_eq!(repo.operation_kind()?, None);
 		assert!(!repo.operation_in_progress()?);
+		// Multi-commit cherry-pick/revert sequencer without
+		// CHERRY_PICK_HEAD/REVERT_HEAD.
+		fs::create_dir_all(git_dir.join("sequencer"))?;
+		fs::write(git_dir.join("sequencer/todo"), "pick deadbeef\n")?;
+		assert_eq!(repo.operation_kind()?, Some("cherry-pick"));
+		fs::write(git_dir.join("CHERRY_PICK_HEAD"), "deadbeef\n")?;
+		assert_eq!(repo.operation_kind()?, Some("cherry-pick"));
+		fs::remove_file(git_dir.join("CHERRY_PICK_HEAD"))?;
+		fs::write(git_dir.join("sequencer/todo"), "revert deadbeef\n")?;
+		assert_eq!(repo.operation_kind()?, Some("revert"));
+		fs::remove_dir_all(git_dir.join("sequencer"))?;
 		Ok(())
 	}
 
@@ -1885,6 +2136,96 @@ mod tests {
 		// resolved locations rather than spellings.
 		assert_eq!(worktrees[1].path.canonicalize()?, linked.canonicalize()?);
 		assert_eq!(worktrees[1].branch.as_deref(), Some("refs/heads/linked-branch"));
+		Ok(())
+	}
+
+	#[test]
+	fn is_common_repo_bare_distinguishes_separate_git_dir_from_bare_dot_git() -> TestResult {
+		let (dir, normal) = repo()?;
+		commit(dir.path(), "tracked", "tracked\n", "initial")?;
+		assert!(!normal.is_common_repo_bare()?);
+
+		let parent = tempfile::tempdir()?;
+		let separate_worktree = parent.path().join("sep-main");
+		let separate_git_dir = parent.path().join("sep-git");
+		git(parent.path(), &[
+			"init",
+			"-b",
+			"main",
+			"--separate-git-dir",
+			&separate_git_dir.to_string_lossy(),
+			&separate_worktree.to_string_lossy(),
+		])?;
+		git(&separate_worktree, &["config", "user.name", "Test User"])?;
+		git(&separate_worktree, &["config", "user.email", "test@example.com"])?;
+		commit(&separate_worktree, "tracked", "tracked\n", "initial")?;
+		let sep_linked = parent.path().join("sep-linked");
+		git(&separate_worktree, &["worktree", "add", "-b", "topic", &sep_linked.to_string_lossy()])?;
+		assert!(!GitRepo::require(&sep_linked)?.is_common_repo_bare()?);
+
+		let bare = parent.path().join("bare.git");
+		git(parent.path(), &[
+			"clone",
+			"--bare",
+			&dir.path().to_string_lossy(),
+			&bare.to_string_lossy(),
+		])?;
+		let bare_linked = parent.path().join("bare-linked");
+		git(&bare, &["worktree", "add", &bare_linked.to_string_lossy(), "main"])?;
+		assert!(GitRepo::require(&bare_linked)?.is_common_repo_bare()?);
+
+		let bare_dot_git = parent.path().join("bare-holder/.git");
+		fs::create_dir_all(&bare_dot_git)?;
+		git(parent.path(), &[
+			"clone",
+			"--bare",
+			&dir.path().to_string_lossy(),
+			&bare_dot_git.to_string_lossy(),
+		])?;
+		let bare_dot_git_linked = parent.path().join("bare-dot-git-linked");
+		git(&bare_dot_git, &[
+			"worktree",
+			"add",
+			"-b",
+			"other",
+			&bare_dot_git_linked.to_string_lossy(),
+			"main",
+		])?;
+		assert!(GitRepo::require(&bare_dot_git_linked)?.is_common_repo_bare()?);
+
+		// `extensions.worktreeConfig = true`: `config.worktree` overrides common
+		// `core.bare`.
+		git(&separate_worktree, &["config", "extensions.worktreeConfig", "true"])?;
+		fs::write(separate_git_dir.join("config.worktree"), "[core]\n\tbare = true\n")?;
+		assert!(GitRepo::require(&sep_linked)?.is_common_repo_bare()?);
+
+		// Repository-local `[include]` overriding `core.bare` and
+		// `extensions.worktreeConfig`.
+		let inc_wt = parent.path().join("inc-main");
+		let inc_git = parent.path().join("inc-git");
+		git(parent.path(), &[
+			"init",
+			"-b",
+			"main",
+			"--separate-git-dir",
+			&inc_git.to_string_lossy(),
+			&inc_wt.to_string_lossy(),
+		])?;
+		git(&inc_wt, &["config", "user.name", "Test User"])?;
+		git(&inc_wt, &["config", "user.email", "test@example.com"])?;
+		commit(&inc_wt, "tracked", "tracked\n", "initial")?;
+		let inc_linked = parent.path().join("inc-linked");
+		git(&inc_wt, &["worktree", "add", "-b", "topic", &inc_linked.to_string_lossy()])?;
+		assert!(!GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
+		fs::write(inc_git.join("bare-override.cfg"), "[core]\n\tbare = true\n")?;
+		git(&inc_wt, &["config", "include.path", "bare-override.cfg"])?;
+		assert!(GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
+
+		// `[include]` enabling `extensions.worktreeConfig` with `config.worktree`
+		// setting `core.bare = true`.
+		fs::write(inc_git.join("bare-override.cfg"), "[extensions]\n\tworktreeConfig = true\n")?;
+		fs::write(inc_git.join("config.worktree"), "[core]\n\tbare = true\n")?;
+		assert!(GitRepo::require(&inc_linked)?.is_common_repo_bare()?);
 		Ok(())
 	}
 }
