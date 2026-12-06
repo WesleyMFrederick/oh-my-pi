@@ -57,7 +57,17 @@ describe("workflow notice", () => {
 		js: true,
 		freshAgents: false,
 		perCallModel: false,
+		turnEndDelivers: false,
 	};
+
+	it("tells only sessions whose results start the next turn to end it instead of waiting on pools", () => {
+		const delivers = renderWorkflowNotice({ ...base, turnEndDelivers: true });
+		const print = renderWorkflowNotice(base);
+		expect(delivers).toContain("Only pools left? End your turn");
+		expect(delivers).not.toContain("Completely blocked?");
+		expect(print).toContain("Completely blocked? Leave `eval` and call the `wait` tool");
+		expect(print).not.toContain("End your turn");
+	});
 
 	it("defaults to workpools and hides eval-defined tools when disabled", () => {
 		const enabled = renderWorkflowNotice(base);

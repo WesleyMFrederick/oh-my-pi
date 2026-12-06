@@ -544,6 +544,29 @@ describe("system prompt tool inventory", () => {
 		expect(await renderDelegation("gated", true)).toEqual([0, 0, 0]);
 	});
 
+	it("tells only sessions whose results start the next turn to end it instead of waiting on subagents", async () => {
+		const renderRestrained = async (turnEndDelivers: boolean) => {
+			const { systemPrompt } = await buildSystemPrompt({
+				cwd: tempDir,
+				contextFiles: [],
+				skills: [],
+				rules: [],
+				toolNames: ["read", "task", "wait"],
+				workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
+				delegationBias: "restrained",
+				eagerTasks: false,
+				turnEndDelivers,
+			});
+			return systemPrompt[0];
+		};
+		const delivers = await renderRestrained(true);
+		const print = await renderRestrained(false);
+		expect(delivers).toContain("only subagents left? End your turn, NEVER `wait` on them");
+		expect(delivers).not.toContain("use `wait` only when completely blocked");
+		expect(print).toContain("use `wait` only when completely blocked");
+		expect(print).not.toContain("End your turn, NEVER `wait`");
+	});
+
 	it("appends each advertised prelude's guidance as its own block", async () => {
 		const { systemPrompt } = await buildSystemPrompt({
 			cwd: tempDir,

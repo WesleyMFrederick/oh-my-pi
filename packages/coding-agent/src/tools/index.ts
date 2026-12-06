@@ -249,6 +249,11 @@ export interface ToolSession {
 	 * false for print, RPC, ACP, and subagent sessions. See `CreateAgentSessionOptions.tuiTranscript`.
 	 */
 	tuiTranscript?: boolean;
+	/**
+	 * A background job's result starts a new turn after the current turn ends (TUI, RPC, print
+	 * with `async.printWake`, subagents). See `CreateAgentSessionOptions.turnEndDelivers`.
+	 */
+	turnEndDelivers?: boolean;
 	/** Whether this session has begun disposal. */
 	isDisposed?: () => boolean;
 	/**

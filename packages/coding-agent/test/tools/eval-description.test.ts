@@ -66,6 +66,17 @@ function wireCellFields(tool: EvalTool): {
 }
 
 describe("eval tool description", () => {
+	it("tells only sessions whose results start the next turn to end it instead of waiting on pools", () => {
+		const delivers = { py: true, js: true, eagerDelegation: true, turnEndDelivers: true };
+		const print = { py: true, js: true, eagerDelegation: true, turnEndDelivers: false };
+		expect(getEvalToolDescription(delivers)).toContain("Only pools left? End your turn");
+		expect(getEvalToolDescription(delivers)).not.toContain("If blocked, leave `eval` and call `wait`");
+		expect(getEvalDocTopics(delivers).agents).toContain("NEVER call the `wait` tool on a pool");
+		expect(getEvalToolDescription(print)).toContain("If blocked, leave `eval` and call `wait`");
+		expect(getEvalDocTopics(print).agents).toContain("Completely blocked? Leave `eval` and call the `wait` tool");
+		expect(getEvalDocTopics(print).agents).not.toContain("End your turn");
+	});
+
 	it("drops the agents topic but keeps wait() when the session forbids spawning", () => {
 		// Subagents with spawns: undefined (resolved to "") cannot launch tasks.
 		// wait() remains usable with completion() handles.

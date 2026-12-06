@@ -210,6 +210,8 @@ export interface AgentSessionConfig {
 	costGate?: CostGateApi;
 	/** Whether the session spawn policy permits the read-only `scout` subagent. Defaults to true. */
 	scoutAllowedBySpawnPolicy?: boolean;
+	/** Whether a background job's result starts a new turn after the current turn ends; see `CreateAgentSessionOptions.turnEndDelivers`. */
+	turnEndDelivers?: boolean;
 	/** Whether the caller explicitly requested yolo/auto-approve behavior for this session. */
 	autoApprove?: boolean;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */

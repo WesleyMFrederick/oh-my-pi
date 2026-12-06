@@ -2456,6 +2456,13 @@ export async function runRootCommand(
 			options.allowSessionModelFallback = isInteractive;
 			options.settingsApproval = isInteractive;
 			options.tuiTranscript = isInteractive;
+			// The TUI and RPC hosts stay up and start a turn per job result; print mode does only with
+			// `async.printWake` (else it cancels the jobs at exit); ACP holds results for the next prompt.
+			options.turnEndDelivers =
+				isInteractive ||
+				mode === "rpc" ||
+				mode === "rpc-ui" ||
+				(!isProtocolMode && cfgAsyncPrintWake.get(settingsInstance));
 			options.autoTitle = isInteractive;
 			options.deferHintCompression = isInteractive;
 			options.settings = settingsInstance;

@@ -43,6 +43,8 @@ tui-debug.log
 coverage/
 .nyc_output/
 packages/ai/test/.temp-images/
+# Session-mode test dirs a run left in the package cwd
+omp-session-modes-*/
 
 # SQLite databases a run leaves in its agent dir (auth.db, models.db, ...)
 *.db
