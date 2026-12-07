@@ -162,6 +162,40 @@ describe("fallback causes", () => {
 		expect(cause).toEqual({ origin: "harness", kind: "rate_limit" });
 	});
 
+	describe("a 429 throttle the provider's own client already retried", () => {
+		const agy429 = (detail: string): AssistantMessage =>
+			({
+				provider: "antigravity-cli",
+				errorStatus: 429,
+				errorMessage: `Antigravity CLI rate limited: ${detail}`,
+			}) as AssistantMessage;
+		const throttle = agy429("RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model.");
+		const retried = AIError.create(AIError.Flag.Transient, AIError.Flag.UsageLimit, AIError.Flag.RetriesExhausted);
+
+		it("Given the retries-exhausted flag, When classified, Then it is a provider rate limit", () => {
+			// Given / When
+			const cause = classifyFallbackCause(throttle, retried);
+			// Then
+			expect(cause).toEqual({ origin: "provider", kind: "rate_limit" });
+		});
+
+		it("Given no retries-exhausted flag, When classified, Then it stays a harness rate limit", () => {
+			// Given / When
+			const cause = classifyFallbackCause(throttle, AIError.create(AIError.Flag.Transient, AIError.Flag.UsageLimit));
+			// Then
+			expect(cause).toEqual({ origin: "harness", kind: "rate_limit" });
+		});
+
+		it("Given explicit quota evidence and the flag, When classified, Then the usage limit wins", () => {
+			// Given
+			const quota = agy429("RESOURCE_EXHAUSTED (code 429): quota_exceeded for this project.");
+			// When
+			const cause = classifyFallbackCause(quota, retried);
+			// Then
+			expect(cause).toEqual({ origin: "provider", kind: "usage_limit" });
+		});
+	});
+
 	it("Given a real Codex HTTP turn limit, When finalized and classified, Then it remains a harness rate limit", async () => {
 		// Given the provider's parsed HTTP representation, not a synthetic code= suffix.
 		const error = await CodexApiError.fromResponse(

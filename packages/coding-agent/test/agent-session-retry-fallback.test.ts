@@ -1089,6 +1089,137 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	describe("a 429 throttle the provider's own CLI already retried", () => {
+		// agy's final quota notice, finalized the way the antigravity-cli provider does.
+		const agy429 = (retried: boolean) =>
+			AIError.finalize(
+				Object.assign(
+					new AIError.ProviderHttpError(
+						"Antigravity CLI rate limited: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model.",
+						429,
+						{ code: "RESOURCE_EXHAUSTED" },
+					),
+					retried ? { errorId: AIError.create(AIError.Flag.RetriesExhausted) } : {},
+				),
+				{ api: "antigravity-acp", provider: "antigravity-cli", model: "gemini-3.1-pro" },
+			);
+
+		it("Given a configured chain, When the retried 429 ends the turn, Then the chain model answers at once", async () => {
+			// Given
+			const failure = await agy429(true);
+			const run = h.fallback({
+				chains: [MINI],
+				respond: model =>
+					sel(model) === SONNET ? finalizedErrorStream(model, failure) : textStream(model, "Recovered"),
+			});
+
+			// When
+			await turn(run.session, "Recover from the retried throttle");
+
+			// Then
+			expect(run.requested).toEqual([SONNET, MINI]);
+			expect(sel(run.session.model!)).toBe(MINI);
+			expect(run.sessionManager.getEntries().filter(entry => entry.type === "model_change")).toMatchObject([
+				{ fallback: { from: SONNET, cause: { origin: "provider", kind: "rate_limit" }, attempt: 1 } },
+			]);
+			expect(run.events("retry_fallback_applied")).toMatchObject([
+				{ from: SONNET, to: MINI, cause: { origin: "provider", kind: "rate_limit" } },
+			]);
+			expect(run.events("retry_fallback_applied")[0]?.reason).toContain(
+				`${SONNET} will be retried after its cooldown.`,
+			);
+			expect(modelSwitchRefusals(run)).toEqual([]);
+		});
+
+		it("Given a configured chain, When the same 429 lacks the flag, Then the model does not switch", async () => {
+			// Given
+			const failure = await agy429(false);
+			const run = h.fallback({
+				chains: [MINI],
+				settings: { "retry.maxRetries": 0 },
+				respond: model =>
+					sel(model) === SONNET ? finalizedErrorStream(model, failure) : { content: ["Unexpected fallback"] },
+			});
+
+			// When
+			await turn(run.session, "Keep the pinned model on a plain throttle");
+
+			// Then
+			expect(run.requested).toEqual([SONNET]);
+			expect(run.sessionManager.getEntries().filter(entry => entry.type === "model_change")).toEqual([]);
+			expect(modelSwitchRefusals(run)).toMatchObject([
+				{ data: { cause: { origin: "harness", kind: "rate_limit" } } },
+			]);
+			expect(lastAssistant(run.session).errorMessage).toContain("HarnessFaultNoFallback (rate_limit):");
+		});
+
+		describe("the guessed cooldown on a primary that keeps tripping", () => {
+			// agy's capacity 429 states no wait, so the cooldown is the 45 s model-capacity guess
+			// (its own jitter and the cooldown jitter are both zero with Math.random stubbed).
+			const BASE_MS = 45_000;
+
+			async function trippingPrimary() {
+				const failure = await agy429(true);
+				const primary = { fails: true };
+				let now = Date.now();
+				vi.spyOn(Date, "now").mockImplementation(() => now);
+				vi.spyOn(Math, "random").mockReturnValue(0);
+				const cooldowns: number[] = [];
+				const suppress = ModelRegistry.prototype.suppressSelector;
+				vi.spyOn(ModelRegistry.prototype, "suppressSelector").mockImplementation(function (
+					this: ModelRegistry,
+					selector,
+					untilMs,
+				) {
+					if (selector.startsWith(SONNET)) cooldowns.push(untilMs - now);
+					suppress.call(this, selector, untilMs);
+				});
+				const run = h.fallback({
+					chains: [MINI],
+					respond: model =>
+						sel(model) === SONNET && primary.fails
+							? finalizedErrorStream(model, failure)
+							: textStream(model, `ok:${sel(model)}`),
+				});
+				// Each turn starts past the primary's latest cooldown, so the session reverts to it first.
+				const nextTurn = async (text: string) => {
+					now += (cooldowns.at(-1) ?? 0) + 1;
+					await turn(run.session, text);
+				};
+				return { run, primary, cooldowns, nextTurn };
+			}
+
+			it("Given back-to-back trips, When each reverts onto a still-limited primary, Then the cooldown doubles up to 30 minutes", async () => {
+				// Given
+				const { run, cooldowns, nextTurn } = await trippingPrimary();
+
+				// When
+				for (let trip = 0; trip < 7; trip++) await nextTurn(`Trip ${trip + 1}`);
+
+				// Then
+				expect(run.requested).toEqual(Array.from({ length: 7 }, () => [SONNET, MINI]).flat());
+				expect(cooldowns).toEqual([1, 2, 4, 8, 16, 32].map(n => n * BASE_MS).concat(30 * 60_000));
+			});
+
+			it("Given the primary served a turn after its trip, When it trips again, Then the base cooldown applies", async () => {
+				// Given
+				const { run, primary, cooldowns, nextTurn } = await trippingPrimary();
+				await nextTurn("First trip");
+				await nextTurn("Second trip");
+				primary.fails = false;
+				await nextTurn("The primary is back");
+				expect(sel(run.session.model!)).toBe(SONNET);
+				primary.fails = true;
+
+				// When
+				await nextTurn("Third trip");
+
+				// Then
+				expect(cooldowns).toEqual([BASE_MS, 2 * BASE_MS, BASE_MS]);
+			});
+		});
+	});
+
 	it("forwards retry fallback events to extension handlers", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const runtime = new ExtensionRuntime();
