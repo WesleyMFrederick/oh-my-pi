@@ -106,6 +106,10 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
+/** Upper bound for a doubled guessed fallback cooldown (a longer base cooldown is kept as is). */
+const RETRY_FALLBACK_COOLDOWN_MAX_MS = 30 * 60 * 1000;
+/** Upward jitter on a guessed fallback cooldown, as a fraction of it. */
+const RETRY_FALLBACK_COOLDOWN_JITTER = 0.2;
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
 // while the client aborted at 4s, dropping the verdict and skipping the nudge).
@@ -467,6 +471,8 @@ export class TurnRecovery {
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
 	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
 	#usageLimitResetAt = new Map<string, number>();
+	/** Back-to-back guessed cooldowns per selector, cleared once that selector serves a turn. */
+	#retryFallbackCooldownTrips = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
 	#malformedFunctionCallRetryCount = 0;
@@ -705,6 +711,7 @@ export class TurnRecovery {
 		const model = this.#host.model();
 		if (model) {
 			const level = this.#host.thinkingLevel();
+			this.#retryFallbackCooldownTrips.delete(formatRetryFallbackSelector(model, level));
 			this.#lastServed = {
 				attribution: {
 					selector: formatRetryFallbackSelector(model, level),
@@ -2122,12 +2129,29 @@ export class TurnRecovery {
 		return this.#host.modelRegistry.isSelectorSuppressed(selector.raw);
 	}
 
-	/** Records the cooldown that should suppress a failing selector. */
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
+	/**
+	 * Records the cooldown that should suppress a failing selector. A `guessed` wait (no provider
+	 * retry-after or usage-report reset behind it; the default when no wait is given) grows per
+	 * back-to-back trip and is jittered; a provider-stated wait is used as given.
+	 */
+	noteRetryFallbackCooldown(
+		currentSelector: string,
+		retryAfterMs: number | undefined,
+		errorMessage: string,
+		guessed = !retryAfterMs || retryAfterMs <= 0,
+	): void {
 		let cooldownMs = retryAfterMs;
 		if (!cooldownMs || cooldownMs <= 0) {
 			const reason = parseRateLimitReason(errorMessage);
 			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
+		}
+		if (guessed) {
+			// A guessed cooldown that reverts onto a still-limited primary trips again at once: double it per
+			// back-to-back trip (bounded) and jitter it upward so parallel sessions do not revert in lockstep.
+			const trips = (this.#retryFallbackCooldownTrips.get(currentSelector) ?? 0) + 1;
+			this.#retryFallbackCooldownTrips.set(currentSelector, trips);
+			const grownMs = Math.min(cooldownMs * 2 ** (trips - 1), Math.max(cooldownMs, RETRY_FALLBACK_COOLDOWN_MAX_MS));
+			cooldownMs = Math.round(grownMs * (1 + Math.random() * RETRY_FALLBACK_COOLDOWN_JITTER));
 		}
 		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
 	}
@@ -2553,9 +2577,29 @@ export class TurnRecovery {
 			role,
 			cause: options.fallbackCause,
 			trigger: options.trigger,
-			reason: describeFallbackCause(options.cause),
+			reason: this.#describeAppliedFallback(options.cause, options.fallbackCause),
 		});
 		return true;
+	}
+
+	/**
+	 * The applied-fallback reason; a provider rate limit the session will leave under cooldown-expiry
+	 * also says that the primary comes back, not when (its cooldown is a guess, grown and jittered).
+	 */
+	#describeAppliedFallback(cause: RetryFallbackCause, fallbackCause: FallbackCause): string | undefined {
+		const reason = describeFallbackCause(cause);
+		const active = this.#activeRetryFallback;
+		if (
+			fallbackCause.origin !== "provider" ||
+			fallbackCause.kind !== "rate_limit" ||
+			!active ||
+			active.pinned ||
+			this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry"
+		) {
+			return reason;
+		}
+		const revert = `${active.originalSelector} will be retried after its cooldown.`;
+		return reason ? `${reason.replace(/\.?$/, ".")} ${revert}` : revert;
 	}
 
 	async #tryRetryModelFallback(
@@ -3441,7 +3485,19 @@ export class TurnRecovery {
 					// to a still-exhausted primary. A switched credential means a
 					// sibling is free now, and that wait covers only the spent one.
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					// A usage-limit wait is still a guess (the credential block's heuristic) unless the error
+					// named a retry-after or a usage report or earlier stated window set it.
+					const statedWait =
+						parsedRetryAfterMs !== undefined ||
+						(usageCooldownMs !== undefined &&
+							(recordedUsageLimitOutcome?.reportResetAtMs !== undefined ||
+								recordedUsageLimitOutcome?.priorBlockedUntilTimed === true));
+					this.noteRetryFallbackCooldown(
+						currentSelector,
+						usageCooldownMs ?? parsedRetryAfterMs,
+						errorMessage,
+						!statedWait,
+					);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					fallbackCause: cause,

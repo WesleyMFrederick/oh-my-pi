@@ -31,6 +31,7 @@
 - Quoted `xd://<tool>` placeholders in system prompt help to avoid HTTP 429 responses from Antigravity Gemini when tool devices are mounted.
 - Reworded the eval commit instructions to avoid an Antigravity Gemini HTTP 429 triggered by the previous wording.
 - Kept Antigravity CLI Gemini tool descriptions in provider schemas by default to avoid HTTP 429 responses with the full inline inventory.
+- An Antigravity CLI Gemini 429 that agy already retried for minutes now switches to the configured fallback chain at once instead of retrying the same model; a plain 429 still keeps the current model. The switch notice says the primary will be retried after its cooldown, and a primary that trips again right after reverting cools down twice as long each time (up to 30 minutes, with up to 20% random extra).
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

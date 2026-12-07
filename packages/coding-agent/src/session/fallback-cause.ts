@@ -91,6 +91,13 @@ const RULES: readonly Rule[] = [
 		matches: f => f.status === 402 && /\bauthentication required\b/i.test(f.text),
 	},
 	{ origin: "provider", kind: "usage_limit", matches: f => f.limit === "quota" },
+	// BECAUSE the provider's own client already retried this throttle to its budget (agy's final
+	// 429 notice), another same-model attempt only re-runs that loop: let the fallback chain answer.
+	{
+		origin: "provider",
+		kind: "rate_limit",
+		matches: f => f.limit === "throttle" && AIError.is(f.errorId, AIError.Flag.RetriesExhausted),
+	},
 	{ origin: "harness", kind: "rate_limit", matches: f => f.limit === "throttle" },
 	{
 		origin: "harness",

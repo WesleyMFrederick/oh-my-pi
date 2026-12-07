@@ -16,6 +16,7 @@ import {
 	type SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
+import { create as createErrorId, Flag } from "../../error/flags";
 import type {
 	AntigravityCliCheckpoint,
 	Context,
@@ -824,7 +825,7 @@ export class AgyHost implements ProviderSessionState {
 		const writer = step.writer;
 		const exhausted = this.#held && quotaNotice(FINAL_NOTICE, this.#held.text);
 		if (exhausted) {
-			this.#fail(rateLimitError(exhausted));
+			this.#fail(retriedRateLimitError(exhausted));
 			return;
 		}
 		this.#releaseHeld(writer);
@@ -1015,6 +1016,16 @@ function quotaNotice(notice: RegExp, text: string): string | undefined {
 /** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */
 function rateLimitError(detail: string): ProviderHttpError {
 	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
+}
+
+/**
+ * The 429 of a turn agy ended on its final notice. agy ≥1.5.14 sends that notice only after
+ * its own retry loop (~2.5 min) failed, so the error carries {@link Flag.RetriesExhausted}
+ * (read off `errorId` by `classify`): no layer above replays it on the same model. The early
+ * cancel in `#rateLimited` stops agy before its retries are spent and must not carry it.
+ */
+function retriedRateLimitError(detail: string): ProviderHttpError {
+	return Object.assign(rateLimitError(detail), { errorId: createErrorId(Flag.RetriesExhausted) });
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */

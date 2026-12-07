@@ -850,8 +850,8 @@ describe("AgentSession retry delay cap", () => {
 		await turn(session, "Transient failure, then account A hits its usage limit");
 		expect(requested).toEqual([GO_FLASH, GO_FLASH, SONNET]);
 		expect(primaryKeys[1]).toBe(primaryKeys[0]);
-		// Past the 30-minute heuristic, still inside A's two-day window.
-		now = startMs + 31 * 60_000;
+		// Past the 30-minute heuristic and its up-to-20% jitter, still inside A's two-day window.
+		now = startMs + 37 * 60_000;
 		await turn(session, "Account B can serve the primary");
 		expect(requested).toEqual([GO_FLASH, GO_FLASH, SONNET, GO_FLASH]);
 		expect(primaryKeys.at(-1)).not.toBe(primaryKeys[0]);
