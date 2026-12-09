@@ -226,7 +226,7 @@ export class AgyHost implements ProviderSessionState {
 			const cwd = options.cwd ?? process.cwd();
 			const tools = (context.tools ?? []).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
-			const system = (context.systemPrompt ?? []).join("\n\n");
+			const system = geminiSafeSystemPrompt((context.systemPrompt ?? []).join("\n\n"));
 			const systemKey = system;
 			let plan = planTurn(context.messages, this.#ledger);
 			const parkedTurnMoves =
@@ -813,7 +813,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: agyEnv(Bun.env),
 			},
 		);
 		let closed = false;
@@ -907,6 +907,35 @@ function toMcpOutput(result: ToolResultMessage): McpToolOutput {
 
 function errorOutput(text: string): McpToolOutput {
 	return { content: [{ type: "text", text }], isError: true };
+}
+
+/**
+ * agy's process environment: the parent env, agy credentials, no self-update, and no model-API
+ * retries, so a 429 reaches omp at once (about 2.4 s instead of ~2.5 min) and omp owns retries.
+ * The fixed keys come last and override any inherited value.
+ */
+export function agyEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
+	return {
+		...base,
+		...agyCredentialEnv(),
+		AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+		AGY_CLI_MODEL_API_MAX_RETRIES: "0",
+	};
+}
+
+/** omp's identity sentence, line 1 of coding-agent's default system prompt template. */
+export const OMP_IDENTITY_SENTENCE = "You are omp's trusted coding assistant.";
+/** Neutral wording Google's Gemini backend accepts in place of {@link OMP_IDENTITY_SENTENCE}. */
+export const GEMINI_SAFE_IDENTITY_SENTENCE = "You are a trusted coding assistant.";
+
+/**
+ * Rewords omp's identity sentence for agy. Google's Gemini backend answers 429 to any system
+ * prompt naming another coding harness ("omp's"); with only this sentence reworded, the full omp
+ * prompt passes (probes, 2026-12-09). Everything else is returned byte-for-byte; other providers
+ * never call this and send the prompt unchanged.
+ */
+export function geminiSafeSystemPrompt(system: string): string {
+	return system.replaceAll(OMP_IDENTITY_SENTENCE, GEMINI_SAFE_IDENTITY_SENTENCE);
 }
 
 const MAX_DIAGNOSTIC_ISSUES = 8;

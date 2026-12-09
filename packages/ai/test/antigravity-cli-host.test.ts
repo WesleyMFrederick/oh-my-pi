@@ -7,7 +7,9 @@ import { type } from "@oh-my-pi/omptype";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import {
 	AgyHost,
+	agyEnv,
 	describeToolArguments,
+	geminiSafeSystemPrompt,
 	type AgyConnection,
 	type AgyHostOptions,
 	type AgyScheduler,
@@ -871,5 +873,39 @@ describe("AgyHost stateful steps", () => {
 		fake.text("Done.");
 		prompt.response.resolve({ stopReason: "end_turn" });
 		await first.done;
+	});
+});
+
+describe("agyEnv", () => {
+	it("Given the parent env sets agy retries, When omp builds agy's env, Then agy retries are off and auto-update stays off", () => {
+		// Given
+		const parent = { PATH: "/usr/bin", AGY_CLI_MODEL_API_MAX_RETRIES: "5" };
+		// When
+		const env = agyEnv(parent);
+		// Then
+		expect(env.AGY_CLI_MODEL_API_MAX_RETRIES).toBe("0");
+		expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
+		expect(env.PATH).toBe("/usr/bin");
+	});
+});
+
+describe("geminiSafeSystemPrompt", () => {
+	it("Given a prompt with omp's identity sentence, When it is made Gemini-safe, Then only that sentence is reworded", () => {
+		// Given
+		const before = "# Header\n\n";
+		const after = "\n\nRest of the prompt, with `omp` tools and omp's rules.\n";
+		// When
+		const result = geminiSafeSystemPrompt(`${before}You are omp's trusted coding assistant.${after}`);
+		// Then
+		expect(result).toBe(`${before}You are a trusted coding assistant.${after}`);
+	});
+
+	it("Given a prompt without the identity sentence, When it is made Gemini-safe, Then it is returned unchanged", () => {
+		// Given
+		const prompt = "You are a custom agent. omp's tools are available.";
+		// When
+		const result = geminiSafeSystemPrompt(prompt);
+		// Then
+		expect(result).toBe(prompt);
 	});
 });
