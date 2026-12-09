@@ -6,6 +6,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	type AgyConnection,
 	agyEnv,
+	geminiSafeSystemPrompt,
 	AgyHost,
 	type AgyTransport,
 	type AgyTransportOptions,
@@ -160,5 +161,26 @@ describe("agyEnv", () => {
 		expect(env.AGY_CLI_MODEL_API_MAX_RETRIES).toBe("0");
 		expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
 		expect(env.PATH).toBe("/usr/bin");
+	});
+});
+
+describe("geminiSafeSystemPrompt", () => {
+	it("Given a prompt with omp's identity sentence, When it is made Gemini-safe, Then only that sentence is reworded", () => {
+		// Given
+		const before = "# Header\n\n";
+		const after = "\n\nRest of the prompt, with `omp` tools and omp's rules.\n";
+		// When
+		const result = geminiSafeSystemPrompt(`${before}You are omp's trusted coding assistant.${after}`);
+		// Then
+		expect(result).toBe(`${before}You are a trusted coding assistant.${after}`);
+	});
+
+	it("Given a prompt without the identity sentence, When it is made Gemini-safe, Then it is returned unchanged", () => {
+		// Given
+		const prompt = "You are a custom agent. omp's tools are available.";
+		// When
+		const result = geminiSafeSystemPrompt(prompt);
+		// Then
+		expect(result).toBe(prompt);
 	});
 });
