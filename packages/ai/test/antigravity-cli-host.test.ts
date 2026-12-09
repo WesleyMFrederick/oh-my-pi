@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	type AgyConnection,
+	agyEnv,
 	AgyHost,
 	type AgyTransport,
 	type AgyTransportOptions,
@@ -146,5 +147,18 @@ describe("AgyHost rate-limit provenance", () => {
 		expect(fake.cancelled).toBe(true);
 		expect(result.status).toBe(429);
 		expect(AIError.is(result.id, AIError.Flag.RetriesExhausted)).toBe(false);
+	});
+});
+
+describe("agyEnv", () => {
+	it("Given the parent env sets agy retries, When omp builds agy's env, Then agy retries are off and auto-update stays off", () => {
+		// Given
+		const parent = { PATH: "/usr/bin", AGY_CLI_MODEL_API_MAX_RETRIES: "5" };
+		// When
+		const env = agyEnv(parent);
+		// Then
+		expect(env.AGY_CLI_MODEL_API_MAX_RETRIES).toBe("0");
+		expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
+		expect(env.PATH).toBe("/usr/bin");
 	});
 });

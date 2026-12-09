@@ -6,6 +6,7 @@
 
 - Defer Codex steering rejected during an active native turn instead of failing the response, and avoid live steering again in that provider session.
 - Codex responses now record the server-reported model as `upstreamModel`, so callers can see which model served a turn instead of only the requested id.
+- The Antigravity CLI provider now starts agy with its model-API retries off (`AGY_CLI_MODEL_API_MAX_RETRIES=0`), so a Gemini 429 reaches omp in seconds instead of after agy's silent ~2.5-minute retry loop; omp owns retries and fallback.
 ## [19.4.6] - 2026-12-06
 
 ### Fixed

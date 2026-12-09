@@ -898,7 +898,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "ignore",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				env: agyEnv(Bun.env),
 			},
 		);
 		let closed = false;
@@ -1019,13 +1019,27 @@ function rateLimitError(detail: string): ProviderHttpError {
 }
 
 /**
- * The 429 of a turn agy ended on its final notice. agy ≥1.5.14 sends that notice only after
- * its own retry loop (~2.5 min) failed, so the error carries {@link Flag.RetriesExhausted}
+ * The 429 of a turn agy ended on its final notice. {@link agyEnv} sets agy's retries to 0, so
+ * that notice means agy's retry budget is spent and the error carries {@link Flag.RetriesExhausted}
  * (read off `errorId` by `classify`): no layer above replays it on the same model. The early
  * cancel in `#rateLimited` stops agy before its retries are spent and must not carry it.
  */
 function retriedRateLimitError(detail: string): ProviderHttpError {
 	return Object.assign(rateLimitError(detail), { errorId: createErrorId(Flag.RetriesExhausted) });
+}
+
+/**
+ * agy's process environment: the parent env, agy credentials, no self-update, and no model-API
+ * retries, so a 429 reaches omp at once (about 2.4 s instead of ~2.5 min) and omp owns retries.
+ * The fixed keys come last and override any inherited value.
+ */
+export function agyEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
+	return {
+		...base,
+		...agyCredentialEnv(),
+		AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+		AGY_CLI_MODEL_API_MAX_RETRIES: "0",
+	};
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */
