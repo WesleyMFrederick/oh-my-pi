@@ -890,7 +890,12 @@ export class SessionTools {
 	}
 
 	#getActiveNonMCPToolNames(): string[] {
-		return this.getEnabledToolNames().filter(name => !isMCPToolName(name) && this.#toolRegistry.has(name));
+		return this.getEnabledToolNames().filter(name => !this.#isMCPOwnedToolName(name) && this.#toolRegistry.has(name));
+	}
+
+	/** An `mcp__` name that the RPC host does not own; host tools may use the prefix too. */
+	#isMCPOwnedToolName(name: string): boolean {
+		return isMCPToolName(name) && !this.#rpcHostToolNames.has(name);
 	}
 
 	/** Names of tools currently exposed at the top level. */
@@ -2961,6 +2966,9 @@ export class SessionTools {
 	 * while preserving the selection of existing ones. Refreshes are serialized
 	 * so an older asynchronous prompt rebuild cannot commit after a newer catalog
 	 * snapshot. During vibe mode, new tools wait for vibe exit.
+	 * Contract: RPC host tools keep their registration and selection even when
+	 * named `mcp__*`; an MCP tool whose name a host tool holds is skipped, as
+	 * {@link refreshRpcHostTools} refuses a name an existing tool already holds.
 	 */
 	refreshMCPTools(mcpTools: CustomTool[]): Promise<void> {
 		const snapshot = [...mcpTools];
@@ -2972,13 +2980,15 @@ export class SessionTools {
 	async #applyMCPToolRefresh(mcpTools: CustomTool[]): Promise<void> {
 		const previousMcpTools = new Map<string, AgentTool>();
 		for (const [name, tool] of this.#toolRegistry) {
-			if (isMCPToolName(name)) previousMcpTools.set(name, tool);
+			if (this.#isMCPOwnedToolName(name)) previousMcpTools.set(name, tool);
 		}
 		const previousMcpManagerToolNames = new Set(this.#mcpManagerToolNames);
-		const previousActiveMcpToolNames = new Set(this.getEnabledToolNames().filter(isMCPToolName));
+		const previousActiveMcpToolNames = new Set(
+			this.getEnabledToolNames().filter(name => this.#isMCPOwnedToolName(name)),
+		);
 		const restorePreviousMcpTools = () => {
 			for (const name of this.#toolRegistry.keys()) {
-				if (isMCPToolName(name)) this.#toolRegistry.delete(name);
+				if (this.#isMCPOwnedToolName(name)) this.#toolRegistry.delete(name);
 			}
 			for (const [name, tool] of previousMcpTools) this.#toolRegistry.set(name, tool);
 			this.#mcpManagerToolNames = previousMcpManagerToolNames;
@@ -2992,10 +3002,20 @@ export class SessionTools {
 			return (extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped) as AgentTool;
 		});
 		const managerToolSet = new Set(managerTools);
-		const reconciledTools = deduplicateMCPToolsByName([...this.#extensionMcpTools.values(), ...managerTools]);
+		const reconciledTools = deduplicateMCPToolsByName([...this.#extensionMcpTools.values(), ...managerTools]).filter(
+			tool => !this.#rpcHostToolNames.has(tool.name),
+		);
+		const hostHeldToolNames = [...this.#extensionMcpTools.keys(), ...managerTools.map(tool => tool.name)].filter(
+			name => this.#rpcHostToolNames.has(name),
+		);
+		if (hostHeldToolNames.length > 0) {
+			logger.warn("MCP tools skipped: an RPC host tool holds the name", {
+				toolNames: [...new Set(hostHeldToolNames)],
+			});
+		}
 
 		for (const name of this.#toolRegistry.keys()) {
-			if (isMCPToolName(name)) this.#toolRegistry.delete(name);
+			if (this.#isMCPOwnedToolName(name)) this.#toolRegistry.delete(name);
 		}
 		this.#mcpManagerToolNames.clear();
 		for (const tool of reconciledTools) {
@@ -3010,7 +3030,7 @@ export class SessionTools {
 		const nextActive = this.#getActiveNonMCPToolNames();
 		for (const name of this.#toolRegistry.keys()) {
 			if (
-				isMCPToolName(name) &&
+				this.#isMCPOwnedToolName(name) &&
 				(previousActiveMcpToolNames.has(name) ||
 					(!vibeActive && this.#mcpManagerToolNames.has(name) && !previousMcpTools.has(name)))
 			) {

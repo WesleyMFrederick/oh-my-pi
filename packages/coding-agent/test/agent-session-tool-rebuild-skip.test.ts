@@ -1862,4 +1862,59 @@ These tools became available:
 		expect(session.getMountedXdevToolNames()).toContain("rpc_reader");
 		expect(rebuildCount).toBeGreaterThan(mountedRebuilds);
 	});
+
+	it("Given an RPC host tool named mcp__x is registered and active, When the MCP catalog refreshes, Then the host tool stays registered and active", async () => {
+		// Given
+		const { session } = newSession(async toolNames => `tools:${toolNames.join(",")}`);
+		const hostTool = createBasicTool("mcp__desk_read", "Desk Read");
+		await session.refreshRpcHostTools([hostTool]);
+		expect(session.getActiveToolNames()).toContain("mcp__desk_read");
+
+		// When
+		await session.refreshMCPTools([
+			createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus"),
+		]);
+
+		// Then
+		expect(session.hasRpcHostTool("mcp__desk_read")).toBe(true);
+		expect(session.getToolByName("mcp__desk_read")?.label).toBe("Desk Read");
+		expect(session.getActiveToolNames()).toContain("mcp__desk_read");
+		expect(session.getActiveToolNames()).toContain("mcp__nucleus_search");
+	});
+
+	it("Given an RPC host tool named mcp__x, When the MCP catalog offers a tool with the same name, Then the host tool keeps the name", async () => {
+		// Given
+		const { session } = newSession(async toolNames => `tools:${toolNames.join(",")}`);
+		await session.refreshRpcHostTools([createBasicTool("mcp__desk_read", "Desk Read")]);
+
+		// When
+		await session.refreshMCPTools([createMcpCustomTool("mcp__desk_read", "desk", "read", "Desk server read")]);
+
+		// Then
+		expect(session.hasRpcHostTool("mcp__desk_read")).toBe(true);
+		expect(session.hasMCPManagerTool("mcp__desk_read")).toBe(false);
+		expect(session.getToolByName("mcp__desk_read")?.label).toBe("Desk Read");
+		expect(session.getActiveToolNames()).toContain("mcp__desk_read");
+	});
+
+	it("Given an RPC host tool named mcp__x, When an MCP catalog refresh rolls back, Then the host tool stays registered and active", async () => {
+		// Given
+		let failRebuild = false;
+		const { session } = newSession(async toolNames => {
+			if (failRebuild) throw new Error("rebuild failed");
+			return `tools:${toolNames.join(",")}`;
+		});
+		await session.refreshRpcHostTools([createBasicTool("mcp__desk_read", "Desk Read")]);
+		failRebuild = true;
+
+		// When
+		await expect(
+			session.refreshMCPTools([createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus")]),
+		).rejects.toThrow("rebuild failed");
+
+		// Then
+		expect(session.getToolByName("mcp__desk_read")?.label).toBe("Desk Read");
+		expect(session.hasRpcHostTool("mcp__desk_read")).toBe(true);
+		expect(session.getActiveToolNames()).toContain("mcp__desk_read");
+	});
 });
