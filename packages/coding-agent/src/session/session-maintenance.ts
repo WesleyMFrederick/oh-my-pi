@@ -70,6 +70,7 @@ import type {
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
+import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
@@ -552,6 +553,8 @@ export interface SessionMaintenanceHost {
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
 	sideStreamFn: StreamFn;
+	/** Whether the session was given its own side stream (the SDK's recording, redacting transport). */
+	sideStreamConfigured: boolean;
 	providerSessionState: Map<string, ProviderSessionState>;
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
@@ -7292,15 +7295,14 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
-									// Route through the session's side stream so model calls are recorded,
-									// and journal every provider attempt.
+									// A configured side stream records and redacts model calls; without one,
+									// use the default transport. Either way, journal every provider attempt.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const stream = await this.#host.sideStreamFn(
-											requestModel,
-											requestContext,
-											requestOptions,
-										);
-										const message = await stream.result();
+										const message = this.#host.sideStreamConfigured
+											? await (
+													await this.#host.sideStreamFn(requestModel, requestContext, requestOptions)
+												).result()
+											: await completeSimple(requestModel, requestContext, requestOptions);
 										journal?.(message);
 										return message;
 									},
