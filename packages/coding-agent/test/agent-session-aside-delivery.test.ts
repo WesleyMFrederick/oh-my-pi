@@ -920,8 +920,6 @@ describe("AgentSession aside delivery", () => {
 					return { content: ["done"] };
 				},
 			],
-			// Two queued messages can arrive in separate batches, each its own model call.
-			handler: { content: ["ok"] },
 		});
 		spyOn(modelRegistry, "getAvailable").mockReturnValue([created.mock]);
 		return { ...created, started, release };
