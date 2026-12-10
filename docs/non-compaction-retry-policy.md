@@ -70,7 +70,7 @@ Beyond `isRetryableError(...)`, empty generic aborts may enter the same retry en
 
 Non-retryable hard errors may consult a configured fallback chain when switching models is the recovery; without a successful switch they do not back off and retry the same failing model. `retry.fallbackOn` narrows which errors consult a chain: `usage-limit` keeps every other error on the current model (retryable ones back off and retry until the budget runs out, hard errors surface), and `except-usage-limit` keeps usage limits off the chain. Fireworks Fast-to-base degradation is an intrinsic one-shot safety net and can run even when `retry.enabled` is false.
 
-Model fallback additionally requires a non-harness cause. Turn/account rate limits (including Codex `turn_rate_limit_exceeded`), steering collisions, invalid-request HTTP 400s, unknown-model HTTP 404s, aborts, and WebSocket lifetime limits never switch models. Transient harness faults can retry the same model within the retry budget; deterministic faults or exhausted retries surface as `HarnessFaultNoFallback (<kind>)` and write `omp:model-switch-refused`. Usage limits, server errors, overload, capacity, payload rejection, refusals, and account-policy failures remain provider causes. Unknown causes must spend the same-model retry budget before switching.
+Model fallback additionally requires a non-harness cause. Turn/account rate limits (including Codex `turn_rate_limit_exceeded`), steering collisions, invalid-request HTTP 400s, unknown-model HTTP 404s, aborts, and WebSocket lifetime limits never switch models. Transient harness faults can retry the same model within the retry budget; deterministic faults or exhausted retries surface as `HarnessFaultNoFallback (<kind>)` and write `omp:model-switch-refused`. Usage limits, server errors, overload, capacity, payload rejection, refusals, and account-policy failures remain provider causes. As upstream does, context-overflow wording outside an HTTP 400 (such as a local server's memory guard) and refused or unreachable connections are provider causes too, and an HTTP 400 the classifier marks retryable (such as a decode-time NaN fault) retries the same model instead of counting as an invalid request. Unknown causes must spend the same-model retry budget before switching.
 
 HTTP 429 and documented short-term throttle signals, such as a GitHub Copilot 403 with an explicit rate-limit message, keep the current model. Explicit exhausted allowance can still allow fallback: examples include monthly spend limits, Cursor plan gates that require a different model, and daily quota violations. When a provider uses `insufficient_quota` for both minute throttles and daily quota, zero minute requests with daily requests still available trigger a same-model retry within the retry budget, unless the body explicitly reports a spending cap or exhausted balance. The primary and task child sessions and the advisor honor the minute reset without relying on `Retry-After`; they do not use the daily reset for that throttle. If the advisor cannot wait within its configured retry budget, it drops that batch without pausing on exhausted quota or counting the drop toward a hard stop. A retry hint or an empty 429 body is not quota evidence. An HTTP 402 authentication challenge, such as Venice's, is not a billing failure and does not switch models. Advisor unknown failures spend the same-model retry budget before switching, even when they include a retry hint. If the hint exceeds `retry.maxDelayMs` with retries remaining, the advisor surfaces the error instead. A switch record is written only after an actual model change.
 
@@ -248,7 +248,10 @@ until the earliest reported future reset when available,
 and state that no request was sent to the source model for that attempt.
 Startup quota skips use the same explanation in `modelFallbackMessage`.
 Request-failure notices include the provider's error instead of implying a
-preflight skip.
+preflight skip. A turn the agent loop ended itself (for example, after the
+model kept missing a soft tool requirement) reads `Turn stopped: …` instead of
+`Request failed: …`, since no request failed. Each switch also records its
+cause on the fallback's `model_change` entry (see `docs/session.md`).
 
 On success, `auto_retry_end` also carries additive `retryErrors`: one `RetryErrorUpdate` (`entryId`, `persistenceKey?`, `note`, `retryRecovery`) per persisted error entry left behind by the retry chain, recording how recovery happened (`recovery`: `plain`/`wait`/`credential`/`model`, plus a human-readable `note` such as `rate-limited; switched account; retried`) and which successful message superseded each error (`supersededBy` with timestamp/provider/model/responseId). Extensions and RPC consumers receive the same fields.
 
@@ -265,6 +268,19 @@ Final failure surfacing:
 - TUI shows: `Retry failed after N attempts: <finalError>`
 - Extensions/hooks receive `auto_retry_end` with same fields
 - RPC consumers receive same event object on stdout stream
+
+### ACP notifications
+
+ACP delivers retry progress through JSON-RPC extension notifications.
+
+| Method | Params |
+| --- | --- |
+| `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
+| `_omp/retry/end` | `sessionId`, `attempt`, `success`, optional `finalError` |
+
+`sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
+
+Error messages omit local HTTP request diagnostics. The agent buffers these live notifications until the client knows the session. Session replay reads the stored transcript.
 
 ## Permanent stop conditions
 
@@ -283,7 +299,7 @@ A new retry chain can still start later on a future retryable error after counte
 ## Operational caveats
 
 - Classification uses normalized `AIError` flags/status plus provider-aware text fallback; it is not limited to structured errors or to regex matching alone.
-- Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps that error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). Marked entries render as a dim, non-error one-line note instead of a red failure (live UI included, via the success event's `retryErrors`), and they are excluded when the LLM context is rebuilt — the display transcript still keeps them visible.
+- Retry strips the failing assistant error from **runtime context** before re-continue, but session history still keeps that error entry. When the retry chain eventually succeeds, each persisted error entry from the chain is marked with a `retryRecovery` marker (`status: "recovered"`, plus kind/attempt/note and the superseding message; entries whose error was rendered moot carry `status: "superseded"` instead). The terminal transcript and session tree show a dim note with a preview of the error. For model fallback, it names the successful request's provider/model route, not the upstream model chosen by that provider. This display works both live (via the success event's `retryErrors`) and after reopening the session. The error entries remain excluded from rebuilt LLM context.
 - `RpcSessionState` currently exposes `autoCompactionEnabled` but not an `autoRetryEnabled` field; RPC callers must track their own toggle state or query settings through other APIs.
 - Model fallback changes append temporary `model_change` entries and may later restore the primary model when its cooldown expires, depending on `retry.fallbackRevertPolicy`.
 - A same-provider Anthropic fallback candidate is skipped while the latest assistant turn carries signed or redacted thinking from a different model and another attempt on the signing model follows; a classifier refusal, account-policy denial, non-retryable error, wait past `retry.maxDelayMs`, spent retry budget, or (only when `retry.rateLimitWalksChain` is `true`) a rate limit on the signing model moves to that candidate, and Anthropic drops the earlier thinking blocks the new model cannot read. The exception is a usage-limit wait past `retry.maxDelayMs` that the authoritative usage-reset opt-in (`retry.waitForUsageReset`) waits out: the signing model is retried after the reset, so the candidate stays skipped. While a classifier refusal's fallback credit can still be redeemed, only the credit's target models pass.

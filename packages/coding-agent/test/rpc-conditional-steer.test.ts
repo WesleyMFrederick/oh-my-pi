@@ -73,9 +73,16 @@ async function pauseAwaitingJob() {
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		timestamp: Date.now(),
 	};
+	// Not session.waitForIdle(): it also waits for steers still preparing images, which a held
+	// normalization never finishes until the test releases it after this pause.
+	const paused = Promise.withResolvers();
+	const unsubscribe = session.subscribe(event => {
+		if (event.type === "agent_pause" && event.awaiting) paused.resolve();
+	});
 	session.agent.emitExternalEvent({ type: "message_end", message });
 	session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
-	await session.waitForIdle();
+	await paused.promise;
+	unsubscribe();
 	if (!session.isAwaitingBackgroundWork) throw new Error("fixture failed to pause awaiting the background job");
 	process.stderr.write("PAUSED\\n");
 }
