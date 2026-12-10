@@ -345,7 +345,7 @@ describe("system prompt tool inventory", () => {
 				skills: [],
 				rules: [],
 				toolNames: ["read", "task", "wait"],
-				workspaceTree: { ...EMPTY_TREE, rootPath: tempDir },
+				workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 				delegationBias: "restrained",
 				eagerTasks: false,
 				turnEndDelivers,

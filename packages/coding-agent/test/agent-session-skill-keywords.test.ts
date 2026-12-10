@@ -141,6 +141,7 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 		js: true,
 		freshAgents: true,
 		perCallModel: false,
+		turnEndDelivers: false,
 	});
 	expect(request).toContain(JSON.stringify(notice).slice(1, -1));
 	expect(session.sessionManager.getTurnBudget()).toEqual({ total: 500_000, spent: 0, hard: true });
