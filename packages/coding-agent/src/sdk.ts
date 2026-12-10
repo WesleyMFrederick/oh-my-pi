@@ -1003,7 +1003,8 @@ export interface CreateAgentSessionOptions {
 	/**
 	 * Maximum for RPC host tools (`set_host_tools`): host tools not named here are withheld,
 	 * never registered or activated. The CLI sets it to the `--agent`/`--tools` launch list so a
-	 * read-only agent cannot gain write tools from the host. Unset: no limit.
+	 * read-only agent cannot gain write tools from the host. With `restrictToolNames` and `toolNames`,
+	 * the limit is `toolNames` (intersected with this list when also set). Otherwise unset: no limit.
 	 */
 	hostToolNameLimit?: string[];
 	/** Names from `toolNames` that a fork inherits as tool commands rather than explicit top-level tools. */
@@ -6086,7 +6087,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
-			toolNameLimit: options.hostToolNameLimit && new Set(normalizeToolNames(options.hostToolNameLimit)),
+			toolNameLimit: hostToolNameLimit,
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,

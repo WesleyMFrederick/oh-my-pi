@@ -624,6 +624,14 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect(session.getEnabledToolNames()).not.toContain("read_board");
 		});
 
+		it("Given toolNames [read, grep] with restrictToolNames and no maximum, when the host sets [archive_workspace], then it is withheld and not registered", async () => {
+			const session = await open({ toolNames: ["read", "grep"], restrictToolNames: true });
+			const { withheldToolNames } = await session.refreshRpcHostTools([def("archive_workspace")]);
+			expect(withheldToolNames).toEqual(["archive_workspace"]);
+			expect(session.getToolByName("archive_workspace")).toBeUndefined();
+			expect(session.getEnabledToolNames()).not.toContain("archive_workspace");
+		});
+
 		it("Given a maximum that includes read_board, when the host sets [archive_workspace, read_board], then only read_board is registered and enabled", async () => {
 			const session = await open({ toolNames: ["read", "read_board"], hostToolNameLimit: ["read", "read_board"] });
 			const { withheldToolNames } = await session.refreshRpcHostTools([def("archive_workspace"), def("read_board")]);
