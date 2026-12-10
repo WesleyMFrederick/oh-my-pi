@@ -17,7 +17,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { getDaemonDir, getTestTempDir, isBunTestRuntime, isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import { logLifecycle, withLifecycleLog } from "../../launch/lifecycle-log";
 
 export interface ProcessIdentity {

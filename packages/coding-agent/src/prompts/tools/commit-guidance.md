@@ -1,1 +1,1 @@
-Use the `commit` namespace in eval for commits instead of staging and committing with Git directly. Draft the commit first, then commit that draft; it includes only work by you and your subagents and leaves other work untouched.
+Use the `commit` namespace in eval for commits instead of staging and committing with Git directly. Draft the commit first, then commit that draft; it includes only work by you and your subagents and leaves other work untouched. To commit some paths only, call `d.only(...globs)` on the draft before committing it.

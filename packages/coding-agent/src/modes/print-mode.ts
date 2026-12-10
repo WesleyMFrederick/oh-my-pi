@@ -8,7 +8,8 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { $flag, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { $flag, logger, postmortem, sanitizeText, stringifyJsonLine } from "@oh-my-pi/pi-utils";
+import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
@@ -27,8 +28,10 @@ import {
 	formatPersistenceDurabilityFailure,
 	formatPersistenceFailure,
 	formatPersistenceNotice,
+	writeStderrLineFlushed,
 } from "./persistence-failure";
 import { initializeExtensions } from "./runtime-init";
+import { submitCliPrompt } from "./skill-command";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import { cfgAsyncPrintWake } from "../tools/settings";
@@ -45,6 +48,8 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */
+	initialCommandStart?: number;
 	/** If true, include thinking blocks in text output */
 	printThoughts?: boolean;
 	/** Whether the caller explicitly started the headless plan flow. */
@@ -128,27 +133,43 @@ export function printableEvent(sessionEvent: AgentSessionEvent): unknown {
  * process.stdout.write is fire-and-forget: a large final record (e.g. a
  * multi-MB agent_end) can be dropped when the process exits before the pipe
  * drains, truncating the record mid-line while the process still exits 0.
- * Each line waits on the previous write's completion callback so records stay
- * ordered and honor backpressure; shutdown blocks on {@link drained}. Same
- * truncation class as issue #5309 (issue #7635).
+ * Only one write is in flight. Coalesce records already waiting behind it,
+ * never delaying an isolated record to fill a batch. Shutdown blocks on
+ * {@link drained}. Same truncation class as issue #5309 (issue #7635).
  */
 class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
+	#queued?: { text: string };
+	#failure?: { error: unknown };
 
 	writeLine(text: string): void {
-		this.#tail = this.#tail.then(() => {
-			const { promise, resolve, reject } = Promise.withResolvers<void>();
-			process.stdout.write(text, err => {
-				if (err) reject(err);
-				else resolve();
-			});
-			return promise;
+		if (this.#failure) return;
+		// Cap combined chunks in UTF-16 code units without scanning UTF-8 bytes.
+		// Large records pass through intact, without copying them into another string.
+		if (this.#queued && this.#queued.text.length + text.length <= 16 * 1024) {
+			this.#queued.text += text;
+			return;
+		}
+		const batch = { text };
+		this.#queued = batch;
+		this.#tail = this.#tail.then(async () => {
+			if (this.#queued === batch) this.#queued = undefined;
+			if (this.#failure) return;
+			try {
+				const { promise, resolve, reject } = Promise.withResolvers<void>();
+				process.stdout.write(batch.text, err => (err ? reject(err) : resolve()));
+				await promise;
+			} catch (error) {
+				// Stop at the first failed write, even if shutdown hasn't joined the tail yet.
+				this.#failure = { error };
+			}
 		});
 	}
 
 	/** Settles once every line written so far has drained; rejects with the first write error. */
-	drained(): Promise<void> {
-		return this.#tail;
+	async drained(): Promise<void> {
+		await this.#tail;
+		if (this.#failure) throw this.#failure.error;
 	}
 }
 
@@ -191,14 +212,22 @@ async function runPrintModeCore(
 	stdout: SerialStdout,
 	signalTeardownActive: () => boolean,
 ): Promise<number> {
-	const { mode, messages = [], initialMessage, initialImages, printThoughts, planYolo = false } = options;
+	const {
+		mode,
+		messages = [],
+		initialMessage,
+		initialImages,
+		initialCommandStart,
+		printThoughts,
+		planYolo = false,
+	} = options;
 	session.disableStopTimeTodoReminders();
 
 	// Emit session header for JSON mode
 	if (mode === "json") {
 		const header = session.sessionManager.getHeader();
 		if (header) {
-			stdout.writeLine(`${JSON.stringify(header)}\n`);
+			stdout.writeLine(`${stringifyJsonLine(header)}\n`);
 		}
 	}
 	// Set up extensions for print mode (no UI, no command context)
@@ -217,8 +246,8 @@ async function runPrintModeCore(
 	// `plan.defaultOnStartup` opens fresh *interactive* sessions in plan mode so a
 	// human can review the plan before it executes. Headless print mode has no
 	// surface to review, approve, or exit a plan from, and the turn carries no
-	// deterministic way out of plan mode — the model must voluntarily emit a valid
-	// `xd://propose` execute-dispatch, and when it does not the run strands until
+	// deterministic way out of plan mode — the model must voluntarily submit a
+	// valid plan with `propose`, and when it does not the run strands until
 	// the deadline (issue #8272). So do not honor the startup default here; the
 	// supported headless plan flow is `--plan-yolo` (auto-approve → implement),
 	// which is wired independently through the prewalk coordinator.
@@ -241,22 +270,7 @@ async function runPrintModeCore(
 	let stderrTail: Promise<void> = Promise.resolve();
 	const writeStderrLine = (line: string): void => {
 		stderrTail = stderrTail
-			.then(async () => {
-				if (process.stderr.write(`${line}\n`)) return;
-				const { promise, resolve } = Promise.withResolvers<void>();
-				// A closed stream never emits `drain`; resolve on error/close too so
-				// an undeliverable diagnostic cannot strand the tail.
-				const settle = (): void => {
-					process.stderr.off("drain", settle);
-					process.stderr.off("error", settle);
-					process.stderr.off("close", settle);
-					resolve();
-				};
-				process.stderr.on("drain", settle);
-				process.stderr.on("error", settle);
-				process.stderr.on("close", settle);
-				await promise;
-			})
+			.then(() => writeStderrLineFlushed(line))
 			// A stderr that throws (EPIPE) must not poison the tail: it would skip
 			// every later diagnostic and reject the awaited tail below.
 			.catch(() => {});
@@ -389,7 +403,7 @@ async function runPrintModeCore(
 	session.subscribe(event => {
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);
+			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -485,20 +499,36 @@ async function runPrintModeCore(
 		if (mode === "text") session.setTextOutputCommitted(false);
 		return true;
 	};
-	/** Prompt the model with one input, gated on strict MCP readiness. */
-	const promptTurn = async (text: string, images?: PrintModeOptions["initialImages"]): Promise<void> => {
+	// Read only once a prompt parses as `/skill:<name>`.
+	const cliPromptHost = {
+		session,
+		get skillCommands() {
+			return new Map(
+				session.skillsSettings?.enableSkillCommands === false
+					? []
+					: session.skills.map(skill => [getSkillSlashCommandName(skill), skill] as const),
+			);
+		},
+	};
+	/**
+	 * Prompt the model with one input, gated on strict MCP readiness. A `/skill:<name>` in the positional text (from
+	 * `commandStart`) runs that skill; stdin and `@file` text never select one.
+	 */
+	const promptTurn = async (
+		text: string,
+		images?: PrintModeOptions["initialImages"],
+		commandStart?: number,
+	): Promise<void> => {
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
-		await logger.time("print:prompt", () =>
-			images !== undefined ? session.prompt(text, { images }) : session.prompt(text),
-		);
+		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, commandStart }));
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages);
+		await promptTurn(initialMessage, initialImages, initialCommandStart);
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
@@ -519,7 +549,7 @@ async function runPrintModeCore(
 		if (unavailable.length > 0) reportStrictFailure();
 	}
 
-	// Opt-in (`async.printWake` / `--wait-async`): background jobs the run started
+	// Default (`async.printWake`, forced by `--wait-async`): background jobs the run started
 	// would otherwise be cancelled by the dispose below. Keep the process alive until
 	// the run ends: each job's async-result (or a child agent's message) resumes the
 	// same run for another loop, and the session ends the run once no wake source
@@ -556,7 +586,7 @@ async function runPrintModeCore(
 			clearTimeout(deadlineTimer);
 		}
 		if (asyncWaitExpired) {
-			writeStderrLine("Error: --max-time reached before the run ended; any running jobs were cancelled.");
+			writeStderrLine("Error: --max-time reached before the run ended; unfinished holding jobs were cancelled.");
 		}
 	}
 
@@ -633,7 +663,6 @@ async function runPrintModeCore(
 	// Block shutdown until every serialized stdout write (including the final
 	// agent_end and late JSON advisor events) has drained; process.exit would
 	// otherwise discard the buffered tail and truncate the last record.
-	await stdout.drained();
 	// Dispose before returning the status instead of hard-exiting ahead of it:
 	// the awaited `dispose()` runs the browser reaper (releaseTabsForOwner), so
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
@@ -642,7 +671,9 @@ async function runPrintModeCore(
 	// durability rather than letting it escape as a raw fatal dump.
 	let durabilityFailure = false;
 	try {
-		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
+		await stdout
+			.drained()
+			.finally(() => session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS }));
 	} catch (error) {
 		if (!persistenceFailure || error !== persistenceFailure) throw error;
 		durabilityFailure = true;
@@ -651,6 +682,9 @@ async function runPrintModeCore(
 		writeStderrLine(formatPersistenceDurabilityFailure(persistenceFailure.message));
 		await stderrTail;
 	}
+
+	// Event forwarding stays live during disposal (e.g. a settling tool).
+	await stdout.drained();
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.
