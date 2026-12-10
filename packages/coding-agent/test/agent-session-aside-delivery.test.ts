@@ -1791,6 +1791,8 @@ describe("AgentSession aside delivery", () => {
 				},
 				{ content: ["queued handled"] },
 			],
+			// Two queued messages can arrive in separate batches, each its own model call.
+			handler: { content: ["ok"] },
 		});
 		spyOn(modelRegistry, "getAvailable").mockReturnValue([mock.model]);
 		const agent = new Agent({
