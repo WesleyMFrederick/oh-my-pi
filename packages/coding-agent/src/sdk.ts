@@ -5982,6 +5982,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			await hydrateFullStartupModelCaches();
 		}
+		// A restricted session never gains host tools outside its `toolNames`, with or without an explicit limit.
+		const explicitHostToolNameLimit =
+			options.hostToolNameLimit && new Set(normalizeToolNames(options.hostToolNameLimit));
+		const hostToolNameLimit =
+			options.restrictToolNames === true && options.toolNames
+				? new Set(
+						normalizeToolNames(options.toolNames).filter(
+							name => !explicitHostToolNameLimit || explicitHostToolNameLimit.has(name),
+						),
+					)
+				: explicitHostToolNameLimit;
 		// Advisor spend recorded before this resume is restored off the critical
 		// path below (issue #9553): a large advisor transcript would otherwise
 		// block createAgentSession for tens of seconds while the whole file is
