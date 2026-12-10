@@ -1789,6 +1789,8 @@ export async function buildSessionOptions(
 	} else if (agentToolNames) {
 		options.toolNames = [...agentToolNames];
 	}
+	// The launch list also caps RPC host tools, so `--agent scout` cannot gain host write tools.
+	if (options.toolNames) options.hostToolNameLimit = options.toolNames;
 	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {
 		options.skills = [];

@@ -1000,6 +1000,12 @@ export interface CreateAgentSessionOptions {
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
 	toolNames?: string[];
+	/**
+	 * Maximum for RPC host tools (`set_host_tools`): host tools not named here are withheld,
+	 * never registered or activated. The CLI sets it to the `--agent`/`--tools` launch list so a
+	 * read-only agent cannot gain write tools from the host. Unset: no limit.
+	 */
+	hostToolNameLimit?: string[];
 	/** Names from `toolNames` that a fork inherits as tool commands rather than explicit top-level tools. */
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
@@ -5067,10 +5073,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
 		const explicitlyRequestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
-		// The launch list as given, before the session adds built-ins below. RPC host
-		// tools are limited to these names: a built-in the session added (manage_skill
-		// under auto-learn, yield, checkpoint/rewind) never lets a host tool of that name in.
-		const launchToolNameLimit = explicitlyRequestedToolNames && new Set(explicitlyRequestedToolNames);
 		// When `requireYieldTool` is set, the subagent's prompts and idle-reminders demand a
 		// `yield` call to terminate. The tool registry already includes `yield` (see
 		// `createTools`), but an explicit `toolNames` list (agent frontmatter `tools` omits
@@ -6084,7 +6086,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
-			toolNameLimit: launchToolNameLimit,
+			toolNameLimit: options.hostToolNameLimit && new Set(normalizeToolNames(options.hostToolNameLimit)),
 			bindsMcpToEval,
 			evalBoundToolNames: initialEvalBoundToolNames,
 			setActiveToolNames: setSessionActiveToolNames,

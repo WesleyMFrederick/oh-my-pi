@@ -615,7 +615,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 	describe("RPC host tools under a launch tool maximum", () => {
 		it("Given a maximum [read, grep], when the host sets [archive_workspace, read_board], then neither is registered or enabled and both are withheld", async () => {
-			const session = await open({ toolNames: ["read", "grep"] });
+			const session = await open({ toolNames: ["read", "grep"], hostToolNameLimit: ["read", "grep"] });
 			const { withheldToolNames } = await session.refreshRpcHostTools([def("archive_workspace"), def("read_board")]);
 			expect(withheldToolNames).toEqual(["archive_workspace", "read_board"]);
 			expect(session.getToolByName("archive_workspace")).toBeUndefined();
@@ -625,7 +625,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 
 		it("Given a maximum that includes read_board, when the host sets [archive_workspace, read_board], then only read_board is registered and enabled", async () => {
-			const session = await open({ toolNames: ["read", "read_board"] });
+			const session = await open({ toolNames: ["read", "read_board"], hostToolNameLimit: ["read", "read_board"] });
 			const { withheldToolNames } = await session.refreshRpcHostTools([def("archive_workspace"), def("read_board")]);
 			expect(withheldToolNames).toEqual(["archive_workspace"]);
 			expect(session.getToolByName("archive_workspace")).toBeUndefined();
@@ -643,7 +643,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		});
 
 		it("Given a withheld host tool, when setActiveToolsByName names it, then it does not become enabled", async () => {
-			const session = await open({ toolNames: ["read", "grep"] });
+			const session = await open({ toolNames: ["read", "grep"], hostToolNameLimit: ["read", "grep"] });
 			await session.refreshRpcHostTools([def("archive_workspace")]);
 			await session.setActiveToolsByName([...session.getEnabledToolNames(), "archive_workspace"]);
 			expect(session.getToolByName("archive_workspace")).toBeUndefined();
@@ -654,7 +654,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		it("Given a maximum [read] and auto-learn turned off after launch, when the host sets [manage_skill], then it is withheld", async () => {
 			const settings = Settings.isolated();
 			cfgAutolearnEnabled.set(settings, true);
-			const session = await open({ settings, toolNames: ["read"] });
+			const session = await open({ settings, toolNames: ["read"], hostToolNameLimit: ["read"] });
 			expect(session.getToolByName("manage_skill")).toBeDefined();
 			cfgAutolearnEnabled.set(settings, false);
 			await session.reconcileBuiltinTools();
