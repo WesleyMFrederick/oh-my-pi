@@ -137,7 +137,23 @@ const RULES: readonly Rule[] = [
 			AIError.is(f.errorId, AIError.Flag.ContentBlocked),
 	},
 	// Specific provider rejections keep their taxonomy even when returned as HTTP 400.
-	{ origin: "harness", kind: "request_invalid", matches: f => f.status === 400 },
+	// A 400 the classifier marks retriable (e.g. a decode-time NaN fault) replays fine; it is not a bad request.
+	{ origin: "harness", kind: "request_invalid", matches: f => f.status === 400 && !AIError.retriable(f.errorId) },
+	// Overflow wording outside a 400 (e.g. a local server's memory guard) is this model's capacity, not the request's.
+	{
+		origin: "provider",
+		kind: "model_capacity_limit",
+		matches: f => AIError.is(f.errorId, AIError.Flag.ContextOverflow),
+	},
+	// No connection reached this provider's endpoint at all; another endpoint is independent of it.
+	{
+		origin: "provider",
+		kind: "endpoint_unreachable",
+		matches: f => {
+			const kind = AIError.classifyNetworkCause(f.text)?.kind;
+			return kind === "refused" || kind === "unreachable";
+		},
+	},
 	{ origin: "provider", kind: "overloaded", matches: f => f.status === 529 || /overload/i.test(f.text) },
 	{
 		origin: "provider",

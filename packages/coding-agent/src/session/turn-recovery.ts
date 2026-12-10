@@ -2825,8 +2825,9 @@ export class TurnRecovery {
 			return false;
 		}
 		if (this.#hasReplayUnsafeOutput(message)) return false;
-		const cause = classifyFallbackCause(message, id);
-		if (cause.origin === "harness" || cause.origin === "unknown") return true;
+		// Harness faults are recorded as refused switches; unknown and provider failures
+		// enter recovery only when a chain could switch (no chain: surface, no same-model backoff).
+		if (classifyFallbackCause(message, id).origin === "harness") return true;
 		const currentSelector = formatRetryFallbackSelector(model, this.#host.thinkingLevel());
 		return this.retryFallbackChainKeys(currentSelector).some(
 			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
