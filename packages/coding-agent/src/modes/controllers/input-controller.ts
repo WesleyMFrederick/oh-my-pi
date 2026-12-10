@@ -1528,13 +1528,15 @@ export class InputController {
 			// The composer resets its text before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
 			const draftText = this.ctx.composer.text();
-			if (submittedText || submittedImages.length > 0) {
+			// Raw input this session receives is journaled; an addressed send belongs to another agent.
+			const journalSubmission = () => {
+				if (!submittedText && submittedImages.length === 0) return;
 				this.ctx.sessionManager.appendCustomEntry("omp:user-submission", {
 					source: "interactive",
 					text: this.ctx.session.obfuscator?.obfuscate(submittedText) ?? submittedText,
 					images: structuredClone(submittedImages),
 				});
-			}
+			};
 			const armed = this.#armedBareCommand;
 			this.#armedBareCommand = undefined;
 			const armedBareCommand =
@@ -1562,6 +1564,7 @@ export class InputController {
 				!text.startsWith("!") &&
 				parsePythonCommandInput(text) === undefined
 			) {
+				journalSubmission();
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
 						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
@@ -1596,6 +1599,7 @@ export class InputController {
 				}
 				return;
 			}
+			journalSubmission();
 
 			// Focused subagent session: the editor is a plain chat box for it.
 			// Everything below (slash/bash/python, loop,
