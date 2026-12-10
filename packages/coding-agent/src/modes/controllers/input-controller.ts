@@ -1531,7 +1531,7 @@ export class InputController {
 			if (submittedText || submittedImages.length > 0) {
 				this.ctx.sessionManager.appendCustomEntry("omp:user-submission", {
 					source: "interactive",
-					text: submittedText,
+					text: this.ctx.session.obfuscator?.obfuscate(submittedText) ?? submittedText,
 					images: structuredClone(submittedImages),
 				});
 			}
@@ -2684,7 +2684,7 @@ export class InputController {
 		if (!text && !images && !richText?.length) return;
 		this.ctx.sessionManager.appendCustomEntry("omp:user-submission", {
 			source: "interactive",
-			text: submittedText,
+			text: this.ctx.session.obfuscator?.obfuscate(submittedText) ?? submittedText,
 			images: images ? structuredClone(images) : undefined,
 		});
 

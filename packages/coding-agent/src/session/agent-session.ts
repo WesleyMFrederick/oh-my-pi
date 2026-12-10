@@ -10435,8 +10435,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					options?.onPromptAdmitted?.();
 				}
 			: options?.onPromptAdmitted;
+		// Persisted text goes through the same secret masking as the user message.
 		this.sessionManager.appendCustomEntry("omp:prompt-submission", {
-			text: typedText,
+			text: this.#obfuscator?.obfuscate(typedText) ?? typedText,
 			images: options?.images ? structuredClone(options.images) : undefined,
 			attribution: options?.attribution ?? (options?.synthetic ? "agent" : "user"),
 			submittedAt,
