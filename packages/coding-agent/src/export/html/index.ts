@@ -7,6 +7,7 @@ import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-util
 import { resolveModelCallEntries } from "../../session/model-call-journal";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
+import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
 import { writeBase64Json } from "./payload";
@@ -206,8 +207,15 @@ export function buildSessionData(sm: SessionManager, state?: AgentState): Sessio
  * All trace transcripts next to `sessionFile`, with export-only header fields stripped
  * and model-call pointers resolved from each transcript's sidecar.
  */
-async function collectExportSubSessions(sessionFile: string): Promise<Record<string, SubSession>> {
-	const subSessions = await collectSubSessions(sessionFile, { includeAdvisors: true, includeCompressed: true });
+async function collectExportSubSessions(
+	sessionFile: string,
+	storage: SessionStorage,
+): Promise<Record<string, SubSession>> {
+	const subSessions = await collectSubSessions(sessionFile, {
+		includeAdvisors: true,
+		includeCompressed: true,
+		storage,
+	});
 	// Keys are slash-joined transcript stems relative to the main session's directory.
 	const transcript = sessionFile.endsWith(".jsonl.gz") ? sessionFile.slice(0, -3) : sessionFile;
 	const subSessionDir = transcript.slice(0, -".jsonl".length);
@@ -247,10 +255,15 @@ async function writeExportHtml(sessionData: SessionData, outputPath: string, opt
 }
 
 /** Attach sub-sessions and the trace, then write the export; returns the output path. */
-async function exportSessionData(sessionData: SessionData, sessionFile: string, opts: ExportOptions): Promise<string> {
+async function exportSessionData(
+	sessionData: SessionData,
+	sessionFile: string,
+	opts: ExportOptions,
+	storage: SessionStorage,
+): Promise<string> {
 	sessionData.entries = await resolveModelCallEntries(sessionFile, sessionData.entries);
 	if (opts.includeSubSessions !== false) {
-		const subSessions = await collectExportSubSessions(sessionFile);
+		const subSessions = await collectExportSubSessions(sessionFile, storage);
 		if (Object.keys(subSessions).length > 0) sessionData.subSessions = subSessions;
 	}
 	sessionData.trace = buildSessionTraceFromSnapshots(sessionData, sessionData.subSessions);
@@ -274,7 +287,7 @@ export async function exportSessionToHtml(
 	const sessionFile = sm.getSessionFile();
 	if (!sessionFile) throw new Error("Cannot export in-memory session to HTML");
 
-	return exportSessionData(buildSessionData(sm, state), sessionFile, opts);
+	return exportSessionData(buildSessionData(sm, state), sessionFile, opts, sm.getStorage());
 }
 
 /** Export session file to HTML (standalone). */
@@ -292,5 +305,5 @@ export async function exportFromFile(inputPath: string, options?: ExportOptions 
 		throw err;
 	}
 
-	return exportSessionData(buildSessionData(sm), inputPath, opts);
+	return exportSessionData(buildSessionData(sm), inputPath, opts, sm.getStorage());
 }
