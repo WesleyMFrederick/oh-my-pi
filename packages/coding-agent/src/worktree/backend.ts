@@ -11,8 +11,6 @@ export interface SessionWorktree {
 	clonedWith?: IsoBackendKind;
 	cloneError?: string;
 	ovnfs?: OvnfsCheckout;
-	/** Set when the repository's `post-checkout` hook failed in the new worktree; the worktree is kept. */
-	hookError?: string;
 }
 
 /** Identity and provenance of a managed ovnfs checkout. */
@@ -30,6 +28,8 @@ export interface WorktreeStart {
 	sourceCwd: string;
 	baseCommit: string;
 	keptChanges: boolean;
+	/** The session moving into the worktree; an ovnfs checkout records it (`ovnfs ls` SESSION). */
+	session?: string;
 }
 
 /** Repository handles needed to inspect a worktree and its branch. */

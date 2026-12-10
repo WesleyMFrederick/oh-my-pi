@@ -3,13 +3,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 afterEach(() => vi.restoreAllMocks());
 
 it("updates async guidance when wait, turn-end delivery, or background execution availability changes", async () => {
 	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
-	const settings = Settings.isolated({ "async.enabled": true });
+	const settings = Settings.isolated();
 	let waitActive = true;
 	const session = {
 		cwd: "/tmp/task-async-description",
@@ -33,6 +32,4 @@ it("updates async guidance when wait, turn-end delivery, or background execution
 			expect(description.includes("Call `wait`")).toBe(waitTool && !turnEndDelivers);
 		}
 	}
-	cfgAsyncEnabled.override(settings, false);
-	expect(tool.description).not.toContain("Results auto-deliver");
 });
