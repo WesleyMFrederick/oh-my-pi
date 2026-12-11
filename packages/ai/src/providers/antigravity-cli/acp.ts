@@ -35,6 +35,8 @@ export interface AgyAcpLaunch {
 	cwd: string;
 	/** Flags after the launch's own, such as the chat host's `--ide-mcp-port`. */
 	args?: readonly string[];
+	/** Additional environment values; credentials and disabled self-update remain launcher-owned. */
+	env?: Record<string, string | undefined>;
 	onUpdate(notification: SessionNotification): void;
 }
 
@@ -67,7 +69,7 @@ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "ignore",
-			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+			env: { ...Bun.env, ...launch.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 		},
 	);
 	let closed = false;

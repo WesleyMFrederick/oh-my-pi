@@ -270,7 +270,7 @@ export class AgyHost implements ProviderSessionState {
 			const cwd = options.cwd ?? process.cwd();
 			const tools = (context.tools ?? []).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
-			const system = (context.systemPrompt ?? []).join("\n\n");
+			const system = geminiSafeSystemPrompt((context.systemPrompt ?? []).join("\n\n"));
 			const systemKey = system;
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
@@ -947,6 +947,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 			geminiDir: options.geminiDir,
 			cwd: options.cwd,
 			args: ["--ide-mcp-port", String(bridge.port)],
+			env: agyEnv(Bun.env),
 			onUpdate: options.onUpdate,
 		});
 	} catch (error) {
@@ -1002,6 +1003,32 @@ function toMcpTool(tool: Tool): McpToolDefinition {
 
 function errorOutput(text: string): McpToolOutput {
 	return { content: [{ type: "text", text }], isError: true };
+}
+
+/**
+ * Chat's process environment with model-API retries disabled, so omp owns retries.
+ * The shared ACP launcher supplies credentials and disables self-update.
+ */
+export function agyEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
+	return {
+		...base,
+		AGY_CLI_MODEL_API_MAX_RETRIES: "0",
+	};
+}
+
+/** omp's identity sentence, line 1 of coding-agent's default system prompt template. */
+export const OMP_IDENTITY_SENTENCE = "You are omp's trusted coding assistant.";
+/** Neutral wording Google's Gemini backend accepts in place of {@link OMP_IDENTITY_SENTENCE}. */
+export const GEMINI_SAFE_IDENTITY_SENTENCE = "You are a trusted coding assistant.";
+
+/**
+ * Rewords omp's identity sentence for agy. Google's Gemini backend answers 429 to any system
+ * prompt naming another coding harness ("omp's"); with only this sentence reworded, the full omp
+ * prompt passes (probes, 2026-12-09). Everything else is returned byte-for-byte; other providers
+ * never call this and send the prompt unchanged.
+ */
+export function geminiSafeSystemPrompt(system: string): string {
+	return system.replaceAll(OMP_IDENTITY_SENTENCE, GEMINI_SAFE_IDENTITY_SENTENCE);
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */

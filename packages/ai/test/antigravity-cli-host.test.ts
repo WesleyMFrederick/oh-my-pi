@@ -1,9 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawnAgyAcp } from "@oh-my-pi/pi-ai/providers/antigravity-cli/acp";
 import {
 	AgyHost,
+	agyEnv,
+	geminiSafeSystemPrompt,
 	type AgyConnection,
 	type AgyTransport,
 	type AgyTransportOptions,
@@ -292,5 +295,54 @@ describe("AgyHost sibling tool calls", () => {
 		expect(harness.sessions).toHaveLength(1);
 		expect(harness.transports).toHaveLength(1);
 		expect(harness.transports[0].closed).toBe(false);
+	});
+});
+
+describe("agyEnv", () => {
+	it("Given the parent env sets agy retries, When the shared launcher starts chat, Then retries and auto-update are off", () => {
+		const parent = { PATH: "/usr/bin", AGY_CLI_MODEL_API_MAX_RETRIES: "5" };
+		const stopped = new Error("spawn intercepted");
+		const spawn = spyOn(Bun, "spawn").mockImplementation(() => {
+			throw stopped;
+		});
+		try {
+			expect(() =>
+				spawnAgyAcp({
+					binary: "agy",
+					agent: "omp",
+					geminiDir: "/unused",
+					cwd: "/unused",
+					env: agyEnv(parent),
+					onUpdate: () => {},
+				}),
+			).toThrow(stopped);
+			const env = spawn.mock.calls[0]?.[1]?.env;
+			expect(env?.AGY_CLI_MODEL_API_MAX_RETRIES).toBe("0");
+			expect(env?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");
+			expect(env?.PATH).toBe("/usr/bin");
+		} finally {
+			spawn.mockRestore();
+		}
+	});
+});
+
+describe("geminiSafeSystemPrompt", () => {
+	it("Given a prompt with omp's identity sentence, When it is made Gemini-safe, Then only that sentence is reworded", () => {
+		// Given
+		const before = "# Header\n\n";
+		const after = "\n\nRest of the prompt, with `omp` tools and omp's rules.\n";
+		// When
+		const result = geminiSafeSystemPrompt(`${before}You are omp's trusted coding assistant.${after}`);
+		// Then
+		expect(result).toBe(`${before}You are a trusted coding assistant.${after}`);
+	});
+
+	it("Given a prompt without the identity sentence, When it is made Gemini-safe, Then it is returned unchanged", () => {
+		// Given
+		const prompt = "You are a custom agent. omp's tools are available.";
+		// When
+		const result = geminiSafeSystemPrompt(prompt);
+		// Then
+		expect(result).toBe(prompt);
 	});
 });
