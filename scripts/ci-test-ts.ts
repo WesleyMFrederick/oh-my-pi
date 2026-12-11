@@ -51,6 +51,22 @@ const onlyFailuresArgs = onlyFailures ? ["--only-failures"] : [];
 // quiet path is whatever the verbose filter is not.
 const quiet = onlyFailures;
 
+// `--files-from=<path>` narrows `local-ts` to the test files listed in <path>
+// (one per line, absolute or repo-relative; blank lines ignored). Each listed
+// file runs in the command a full `local-ts` run would put it in, so
+// coding-agent suites keep their isolated bucket processes: run together in one
+// `bun test` they leak process-wide state (HOME, env, singletons) into each
+// other and fail. cc-workflows-plugin's omp-affected-tests hands its selection
+// here instead of planning its own `bun test` invocations. Only the `=` form is
+// accepted, so the value is never mistaken for the positional mode.
+const filesFromArg = args.find(arg => arg.startsWith("--files-from="));
+if (filesFromArg !== undefined && requestedMode !== "local-ts") {
+	throw new Error(`--files-from only works with local-ts (got ${requestedMode})`);
+}
+// Repo-relative posix paths of the listed files; null runs the whole suite.
+const selectedTestFiles =
+	filesFromArg === undefined ? null : await readSelectedTestFiles(filesFromArg.slice("--files-from=".length));
+
 const validModes: Record<Mode, true> = {
 	all: true,
 	local: true,
@@ -114,10 +130,12 @@ const nativeAndIntegrationPackages = [
 	"packages/typescript-edit-benchmark",
 ];
 
+const projectToolTestFile = ".omp/tests/tui.test.ts";
+
 const projectToolTestCommand: TestCommand = {
 	label: ".omp/tests (project-local TUI debug tool)",
 	cwd: ".",
-	command: ["bun", "test", ...onlyFailuresArgs, "./.omp/tests/tui.test.ts"],
+	command: ["bun", "test", ...onlyFailuresArgs, `./${projectToolTestFile}`],
 	parallel: 1,
 };
 
@@ -249,6 +267,47 @@ function workspaceTestCommand(pkg: string, parallel: number, options: { extraArg
 	};
 }
 
+// Read a `--files-from` list as sorted, de-duplicated repo-relative posix paths.
+// Every listed file must exist; otherwise nothing runs.
+async function readSelectedTestFiles(listPath: string): Promise<string[]> {
+	const entries = (await Bun.file(path.resolve(listPath)).text())
+		.split("\n")
+		.map(line => line.trim())
+		.filter(line => line.length > 0);
+	const files = [
+		...new Set(
+			entries.map(entry => path.relative(repoRoot, path.resolve(repoRoot, entry)).split(path.sep).join("/")),
+		),
+	].sort();
+	const exists = await Promise.all(files.map(file => Bun.file(path.join(repoRoot, file)).exists()));
+	const missing = files.filter((_, index) => !exists[index]);
+	if (missing.length > 0) {
+		throw new Error(`--files-from lists test files that do not exist: ${missing.join(", ")}`);
+	}
+	return files;
+}
+
+// The listed files inside `pkg`, as `./`-prefixed package-relative paths.
+function selectedFilesIn(files: string[], pkg: string): string[] {
+	const prefix = `${pkg}/`;
+	return files.filter(file => file.startsWith(prefix)).map(file => `./${file.slice(prefix.length)}`);
+}
+
+// A workspace command limited to the listed files in `pkg`, or none when it has
+// none. Its label differs from the whole-package label so the timing history's
+// whole-package wall time (keyed by label) never records a partial run.
+function selectedWorkspaceTestCommands(files: string[], pkg: string, parallel: number): TestCommand[] {
+	const pkgFiles = selectedFilesIn(files, pkg);
+	if (pkgFiles.length === 0) return [];
+	const noun = pkgFiles.length === 1 ? "file" : "files";
+	return [
+		{
+			...workspaceTestCommand(pkg, parallel, { extraArgs: [...onlyFailuresArgs, ...pkgFiles] }),
+			label: `${pkg} (${pkgFiles.length} selected ${noun})`,
+		},
+	];
+}
+
 // The Rust suite as one pooled command, so root `bun run test` reports TS and
 // Rust under the same progress stream / failure report. Delegates to
 // run-rs-task.ts, which self-skips when the branch changed no Rust-affecting file
@@ -321,7 +380,10 @@ function classifyCodingAgentTest(testFile: string, content: string): CodingAgent
 async function getCodingAgentTestPartition(): Promise<CodingAgentTestPartition> {
 	codingAgentTestPartitionPromise ??= (async () => {
 		const codingAgentDir = path.join(repoRoot, "packages/coding-agent");
-		const testFiles = (await collectTestsUnder(path.join(codingAgentDir, "test"), codingAgentDir)).sort();
+		const testFiles =
+			selectedTestFiles === null
+				? (await collectTestsUnder(path.join(codingAgentDir, "test"), codingAgentDir)).sort()
+				: selectedFilesIn(selectedTestFiles, codingAgentCwd).map(file => file.slice("./".length));
 		const partition: CodingAgentTestPartition = {
 			singleton: [],
 			ui: [],
@@ -538,6 +600,8 @@ async function codingAgentTestCommands(bucket: CodingAgentBucket): Promise<TestC
 	const partition = await getCodingAgentTestPartition();
 	const testFiles = partition[bucket];
 	if (testFiles.length === 0) {
+		// A `--files-from` run simply has nothing listed in this bucket.
+		if (selectedTestFiles !== null) return [];
 		throw new Error(`No coding-agent ${bucket} tests matched`);
 	}
 	const plan = codingAgentBucketPlans[bucket];
@@ -589,6 +653,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 		// this one quiet runner so the whole suite shares one progress stream and
 		// one failure report.
 		case "local-ts":
+			if (selectedTestFiles !== null) return await selectedLocalTsCommands(selectedTestFiles);
 			return [
 				...fastWorkspacePackages.map(pkg => workspaceTestCommand(pkg, 8, { extraArgs: onlyFailuresArgs })),
 				...nativeAndIntegrationPackages.map(pkg => workspaceTestCommand(pkg, 4, { extraArgs: onlyFailuresArgs })),
@@ -602,6 +667,43 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 		case "local":
 			return [...(await commandsForMode("local-ts")), rustTestCommand()];
 	}
+}
+
+// `local-ts` narrowed to `--files-from`: the full run's commands, each limited to
+// its listed files, and commands with none dropped. Packages full `local-ts`
+// never runs (packages/stats, packages/browser-relay, ...) still get a command
+// for their listed files, so a selected-files run never silently drops a
+// selected test; a listed file no command covers is an error.
+async function selectedLocalTsCommands(files: string[]): Promise<TestCommand[]> {
+	const plannedPackages = [
+		...fastWorkspacePackages,
+		...nativeAndIntegrationPackages,
+		...localOnlyWorkspacePackages,
+		codingAgentCwd,
+	];
+	const otherPackages = [
+		...new Set(
+			files.flatMap(file => {
+				const pkg = /^packages\/[^/]+(?=\/)/.exec(file)?.[0];
+				return pkg === undefined || plannedPackages.includes(pkg) ? [] : [pkg];
+			}),
+		),
+	].sort();
+	const coveredPrefixes = [...plannedPackages, ...otherPackages].map(pkg => `${pkg}/`);
+	const uncovered = files.filter(
+		file => file !== projectToolTestFile && !coveredPrefixes.some(prefix => file.startsWith(prefix)),
+	);
+	if (uncovered.length > 0) {
+		throw new Error(`--files-from lists files no local-ts command runs: ${uncovered.join(", ")}`);
+	}
+	return [
+		...fastWorkspacePackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 8)),
+		...nativeAndIntegrationPackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 4)),
+		...(files.includes(projectToolTestFile) ? [projectToolTestCommand] : []),
+		...localOnlyWorkspacePackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 4)),
+		...otherPackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 4)),
+		...(await commandsForMode("coding-agent-heavy")),
+	];
 }
 
 // Self-hosted runners may carry cloud credentials (`AWS_*`) in their
