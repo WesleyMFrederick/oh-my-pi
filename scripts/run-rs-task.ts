@@ -15,7 +15,8 @@ const RUST_AFFECTING_FILE_NAMES = [
 	".rustfmt.toml",
 ] as const satisfies readonly string[];
 // Remote-tracking trunks the branch is diffed against (a local `main` can carry the commits being checked).
-const TRUNKS = ["upstream/main", "origin/main"] as const satisfies readonly string[];
+// origin/wesley/dev is the fork's integration trunk.
+const TRUNKS = ["upstream/main", "origin/main", "origin/wesley/dev"] as const satisfies readonly string[];
 // Vendored path-patched crates are workspace members for Bazel hermeticity
 // (path-patch rendering is machine-local), but cargo dev tasks keep their
 // historical scope: the forks are not held to workspace format/lint/test gates.
@@ -133,12 +134,11 @@ async function decideWhetherToRun(): Promise<RunDecision> {
 	const changed = await changedPathsSinceTrunk();
 	if (typeof changed === "string")
 		return { run: true, reason: `cannot tell what this checkout changed (${changed}).` };
-	const rust = changed.filter(isRustAffectingPath);
+	const rust = changed.paths.filter(isRustAffectingPath);
 	if (rust.length === 0) {
 		return {
 			run: false,
-			reason:
-				"no Rust-affecting change since the merge base with main. Set OMP_FORCE_RUST_TASKS=1 to run it anyway.",
+			reason: `no Rust-affecting change since the merge base with ${changed.trunk}. Set OMP_FORCE_RUST_TASKS=1 to run it anyway.`,
 		};
 	}
 	return {
@@ -154,10 +154,12 @@ function isEnabled(value: string | undefined): boolean {
 }
 
 /**
- * Paths changed since the merge base with each fetched trunk (three-dot, so the trunk's newer commits
- * do not count), plus uncommitted and untracked files; a string says why that cannot be known.
+ * Paths changed since the merge base with the nearest fetched trunk (fewest commits from that base to
+ * HEAD, so a fork branch is not charged with its integration trunk's own changes; three-dot, so the
+ * trunk's newer commits do not count), plus uncommitted and untracked files; a string says why that
+ * cannot be known.
  */
-async function changedPathsSinceTrunk(): Promise<string[] | string> {
+async function changedPathsSinceTrunk(): Promise<{ trunk: string; paths: string[] } | string> {
 	const shallow = await git("rev-parse", "--is-shallow-repository");
 	if (!shallow.ok) return shallow.error;
 	// A shallow clone can report a stale merge base.
@@ -165,18 +167,23 @@ async function changedPathsSinceTrunk(): Promise<string[] | string> {
 	// `--untracked-files=all` lists a new crate's files instead of one `crates/new/` entry.
 	const status = await git("status", "--porcelain", "-z", "--untracked-files=all");
 	if (!status.ok) return status.error;
-	const paths = getChangedPathsFromPorcelain(status.text);
-	let diffed = false;
+	let nearest: { trunk: string; base: string; distance: number } | undefined;
 	for (const trunk of TRUNKS) {
 		const base = await git("merge-base", "HEAD", `refs/remotes/${trunk}`);
 		if (!base.ok) continue;
-		diffed = true;
-		// `--no-renames` reports both sides, so moving a file out of a crate still counts.
-		const committed = await git("diff", "--no-renames", "--name-only", "-z", base.text.trim(), "HEAD");
-		if (!committed.ok) return committed.error;
-		paths.push(...committed.text.split("\0").filter(Boolean));
+		const baseSha = base.text.trim();
+		const count = await git("rev-list", "--count", `${baseSha}..HEAD`);
+		if (!count.ok) return count.error;
+		const distance = Number.parseInt(count.text.trim(), 10);
+		if (nearest === undefined || distance < nearest.distance) nearest = { trunk, base: baseSha, distance };
 	}
-	return diffed ? paths : `no fetched ${TRUNKS.join(" or ")}`;
+	if (nearest === undefined) return `no fetched ${TRUNKS.join(" or ")}`;
+	// `--no-renames` reports both sides, so moving a file out of a crate still counts.
+	const committed = await git("diff", "--no-renames", "--name-only", "-z", nearest.base, "HEAD");
+	if (!committed.ok) return committed.error;
+	const paths = getChangedPathsFromPorcelain(status.text);
+	paths.push(...committed.text.split("\0").filter(Boolean));
+	return { trunk: nearest.trunk, paths };
 }
 
 async function git(...args: string[]): Promise<GitResult> {
