@@ -191,7 +191,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 
 	it("sizes a forced 2576px shape on OpenAI by the price the tokenizer will charge each frame", async () => {
 		// `5x8-bw` forces 2576px frames; OpenAI bills them 81² × 1.2 = 7,874 each, above the 5,024 default estimate.
-		const model = { ...getBundledModel("openai-codex", "gpt-6.1-sol")!, contextWindow: 400_000, maxTokens: 32_000 };
+		const model = { ...getBundledModel("openai-codex", "gpt-6.2-sol")!, contextWindow: 400_000, maxTokens: 32_000 };
 		session.agent.setModel(model);
 		cfgSnapcompactShape.set(session.settings, "5x8-bw");
 		const shape = snapcompact.resolveShape(model, "5x8-bw");
@@ -253,7 +253,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		// Gemini 3 bills a fixed 1,120 per image at any size.
 		["google", "gemini-3.1-pro-preview", 2048, () => 1120],
 		// GPT bills 32px patches × 1.2 over the frame's real height (the last frame hugs its rows).
-		["openai-codex", "gpt-6.1-sol", 1568, (height: number) => Math.ceil(49 * Math.ceil(height / 32) * 1.2)],
+		["openai-codex", "gpt-6.2-sol", 1568, (height: number) => Math.ceil(49 * Math.ceil(height / 32) * 1.2)],
 	] as const)(
 		"persists the trigger's post-commit count as tokensAfter for a real %s archive",
 		async (provider, id, frameSize, frameTokens) => {

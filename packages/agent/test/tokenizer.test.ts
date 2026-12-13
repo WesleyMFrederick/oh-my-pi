@@ -780,7 +780,7 @@ describe("countMessage replayed thinking", () => {
 // that produced it, and Codex bills each replayed turn at its reported reasoning tokens. The
 // ciphertext (~3x larger) is not that price; reasoning that is not replayed costs nothing.
 describe("replayed Responses reasoning", () => {
-	const sol = bundled<"openai-codex-responses">("openai-codex", "gpt-6.1-sol");
+	const sol = bundled<"openai-codex-responses">("openai-codex", "gpt-6.2-sol");
 	const otherCodex = bundled<"openai-codex-responses">("openai-codex", "gpt-6-sol");
 	const openai = bundled<"openai-responses">("openai", "gpt-6.1-sol");
 	const filteringOpenai = { ...openai, compat: { ...openai.compat, filterReasoningHistory: true } };

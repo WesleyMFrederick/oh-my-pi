@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { isExcludedModel } from "../compat/behavior";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
@@ -342,6 +343,11 @@ function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {
 
 	const visibility = toNonEmptyString(payload.visibility)?.toLowerCase();
 	if (visibility === "hide" || visibility === "hidden") {
+		return null;
+	}
+	// Retired slugs (both plain and `-wm`) never reach the roster, so a `-wm`
+	// listing cannot re-synthesize a retired plain route either.
+	if (isExcludedModel("openai-codex", slug)) {
 		return null;
 	}
 

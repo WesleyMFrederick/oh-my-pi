@@ -52,7 +52,7 @@ const ANTHROPIC_MODEL = testModel(
 	1_000_000,
 );
 const ANTHROPIC_PROXY_MODEL = rebase(ANTHROPIC_MODEL, "https://anthropic-proxy.example.com");
-const CODEX_MODEL = getBundledModel("openai-codex", "gpt-6.1-sol");
+const CODEX_MODEL = getBundledModel("openai-codex", "gpt-6.2-sol");
 const XAI_MODEL = getBundledModel("xai", "grok-4.7");
 const XAI_OAUTH_MODEL = getBundledModel("xai-oauth", "grok-4.7");
 const CURSOR_CLAUDE_MODEL = getBundledModel("cursor", "claude-opus-5-high");

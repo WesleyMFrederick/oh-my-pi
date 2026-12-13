@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Removed `openai-codex/gpt-6.1-sol` (and its `-wm` worker route) from the bundled catalog and from live Codex discovery; it no longer shows in any model list.
+
 ### Fixed
 
 - Fixed `antigravity-cli` offering Claude Opus 5.5, Claude Sonnet 5.5 and GPT-OSS 120B, which draw on a shared Antigravity quota that returns `RESOURCE_EXHAUSTED` (429) and drops turns; the provider now lists Gemini models only, and a regeneration no longer restores the removed rows from the previous snapshot.

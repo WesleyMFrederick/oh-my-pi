@@ -200,9 +200,9 @@ describe("createSettingsAwareStreamFn", () => {
 	});
 
 	it("fits the output cap at the called model's prices, not an earlier model's", () => {
-		// Gemini bills any image a flat 1,120 tokens; GPT-6.1 bills this one 4,763.
+		// Gemini bills any image a flat 1,120 tokens; GPT-6.2 bills this one 4,763.
 		const gemini = getBundledModel("google", "gemini-3-pro-preview") as Model;
-		const codex: Model = { ...getBundledModel("openai-codex", "gpt-6.1-sol"), contextWindow: 10_000 };
+		const codex: Model = { ...getBundledModel("openai-codex", "gpt-6.2-sol"), contextWindow: 10_000 };
 		const image = { type: "image", data: pngWithSize(2000, 2000), mimeType: "image/png", detail: "original" };
 		const context = { messages: [{ role: "user", content: [image], timestamp: 0 }] } as unknown as Context;
 		const { fn: base, calls } = captureBase();
@@ -221,7 +221,7 @@ describe("createSettingsAwareStreamFn", () => {
 	it("recounts replayed reasoning for a model it does not replay to", () => {
 		// Same encoding, different Responses reader: only the producing model
 		// replays the turn's 5,000 reasoning tokens.
-		const sol: Model = { ...getBundledModel("openai-codex", "gpt-6.1-sol"), contextWindow: 10_000, maxTokens: 9_000 };
+		const sol: Model = { ...getBundledModel("openai-codex", "gpt-6.2-sol"), contextWindow: 10_000, maxTokens: 9_000 };
 		const other: Model = { ...getBundledModel("openai-codex", "gpt-6-sol"), contextWindow: 10_000, maxTokens: 9_000 };
 		const context = replayedReasoningContext(sol);
 		const { fn: base, calls } = captureBase();
