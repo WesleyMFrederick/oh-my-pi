@@ -109,6 +109,24 @@ describe("contextFiles.extra", () => {
 		expect(byPath.has(path.join(primary, "AGENTS.md"))).toBe(false);
 	});
 
+	test("a worktree nested in the primary checkout still walks up to the checkout's extra files", async () => {
+		// Given extra files only in the primary checkout and the directory holding the nested worktree
+		const primary = home.join("code", "primary");
+		const worktree = home.join("code", "primary", "trees", "wq");
+		await linkWorktree(primary, worktree);
+		await writeFiles(primary, {
+			"AGENTS.local.md": "# primary personal\n",
+			"trees/AGENTS.local.md": "# trees personal\n",
+		});
+
+		// When a session in the nested worktree loads the extra name
+		const byPath = contents(await load(["AGENTS.local.md"], worktree));
+
+		// Then the walk still loads every enclosing copy
+		expect(byPath.get(path.join(primary, "trees", "AGENTS.local.md"))).toBe("# trees personal\n");
+		expect(byPath.get(path.join(primary, "AGENTS.local.md"))).toBe("# primary personal\n");
+	});
+
 	test("loads a user-agent-dir extra file without shadowing user AGENTS.md", async () => {
 		await writeFiles(agentDir, { "AGENTS.md": "# user shared\n", "AGENTS.local.md": "# user personal\n" });
 		await writeFiles(tmp.path(), { "AGENTS.md": "# project\n" });

@@ -48,6 +48,44 @@ describe("standalone AGENTS.md walk from a checkout nested in another checkout",
 		},
 	);
 
+	// A worktree whose Git metadata is broken is not provably the same repository: git
+	// discovery falls through to the enclosing checkout, which must not count as a match.
+	test.each<[string, (repo: string, worktree: string) => void]>([
+		[
+			"admin dir was deleted",
+			repo => fs.rmSync(path.join(repo, ".git", "worktrees", "wq"), { recursive: true, force: true }),
+		],
+		[
+			".git file points nowhere",
+			(_repo, worktree) => fs.writeFileSync(path.join(worktree, ".git"), "gitdir: /nonexistent\n"),
+		],
+	])("nested worktree whose %s still loads the enclosing checkout's AGENTS.md", async (_label, breakGitMetadata) => {
+		// Given a linked worktree nested in the primary checkout whose Git metadata is broken
+		clearCache();
+		using tmp = TempDir.createSync("pi-agents-md-nested-broken-wt-");
+		const home = fs.realpathSync(tmp.path());
+		const repo = path.join(home, "ws", "repo");
+		const worktree = path.join(repo, "trees", "wq");
+		await initRepo(repo);
+		await $`git -C ${repo} worktree add -q --detach ${worktree}`.quiet();
+		breakGitMetadata(repo, worktree);
+		await writeFiles(home, {
+			"ws/AGENTS.md": "workspace",
+			"ws/repo/AGENTS.md": "primary checkout copy",
+			"ws/repo/trees/wq/AGENTS.md": "worktree copy",
+		});
+
+		// When the walk starts in the nested worktree
+		const result = await loadAgentsMd({ cwd: worktree, home, repoRoot: worktree });
+
+		// Then the walk loads every file, as it does for unrelated nested directories
+		expect(result.items.map(file => file.path)).toEqual([
+			path.join(worktree, "AGENTS.md"),
+			path.join(repo, "AGENTS.md"),
+			path.join(home, "ws", "AGENTS.md"),
+		]);
+	});
+
 	test("a different repository nested in a checkout still loads the enclosing checkout's AGENTS.md", async () => {
 		// Given an independent repository nested inside another repository's checkout
 		clearCache();

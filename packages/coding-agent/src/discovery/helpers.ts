@@ -738,13 +738,21 @@ function isWithin(parent: string, child: string): boolean {
 	);
 }
 
-/** Real path of the git common dir owning `dir`, or null outside any repo. */
+/**
+ * Real path of the git common dir of the checkout rooted exactly at `dir`, or
+ * null. Git discovery walks up, so a broken or stale `.git` in `dir` resolves
+ * an enclosing checkout; that answer belongs to another directory and is
+ * rejected.
+ */
 async function realCommonDir(dir: string): Promise<string | null> {
-	const commonDir = vcs.gitInfo(dir)?.commonDir;
-	if (!commonDir) return null;
+	const info = vcs.gitInfo(dir);
+	if (!info) return null;
 	// git writes realpath'd admin pointers; match them across symlinked
 	// prefixes (macOS /var -> /private/var).
-	return fs.promises.realpath(commonDir).catch(() => path.resolve(commonDir));
+	const real = (p: string) => fs.promises.realpath(p).catch(() => path.resolve(p));
+	const [realDir, realRoot] = await Promise.all([real(dir), real(info.repoRoot)]);
+	if (!samePath(realDir, realRoot)) return null;
+	return real(info.commonDir);
 }
 
 /**
@@ -784,16 +792,21 @@ async function findEnclosingSameRepoCheckout(repoRoot: string, boundary: string)
  * The project root itself (the repository root, or cwd without one) is exempt,
  * so a repository cloned to `~/.dotfiles` still loads its own files.
  *
- * A linked worktree nested inside another checkout of the same repository
- * (e.g. `repo/.worktrees/wq`) skips that checkout's files and everything
- * between: they are the same project at another revision, a duplicate copy.
- * The walk continues above that checkout, so workspace files still load. A
- * different repository nested in a checkout still loads the enclosing files.
+ * With `skipEnclosingSameRepoCheckout` (default false), a linked worktree
+ * nested inside another checkout of the same repository (e.g.
+ * `repo/.worktrees/wq`) skips that checkout's files and everything between:
+ * they are the same project at another revision, a duplicate copy. The walk
+ * continues above that checkout, so workspace files still load. A different
+ * repository nested in a checkout, or a worktree whose Git metadata does not
+ * resolve to its own root, still loads the enclosing files. Tracked files
+ * (AGENTS.md, CLAUDE.md) set it; untracked extras such as AGENTS.local.md
+ * exist only in the checkout that holds them, so they leave it off.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
 	providerId: string,
 	fileName: string,
+	options: { skipEnclosingSameRepoCheckout?: boolean } = {},
 ): Promise<LoadResult<ContextFile>> {
 	const items: ContextFile[] = [];
 	const warnings: string[] = [];
@@ -810,7 +823,7 @@ export async function loadStandaloneContextFiles(
 	const excludeHome = scanToHome;
 	const projectRoot = repoRoot ?? cwd;
 	const enclosing =
-		repoRoot !== null && !samePath(boundary, repoRoot)
+		options.skipEnclosingSameRepoCheckout && repoRoot !== null && !samePath(boundary, repoRoot)
 			? await findEnclosingSameRepoCheckout(repoRoot, boundary)
 			: null;
 
