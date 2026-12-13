@@ -49,7 +49,8 @@ describe("standalone AGENTS.md walk from a checkout nested in another checkout",
 	);
 
 	// A worktree whose Git metadata is broken is not provably the same repository: git
-	// discovery falls through to the enclosing checkout, which must not count as a match.
+	// discovery falls through to the enclosing checkout or fails to read the metadata, and
+	// neither may count as a match.
 	test.each<[string, (repo: string, worktree: string) => void]>([
 		[
 			"admin dir was deleted",
@@ -58,6 +59,10 @@ describe("standalone AGENTS.md walk from a checkout nested in another checkout",
 		[
 			".git file points nowhere",
 			(_repo, worktree) => fs.writeFileSync(path.join(worktree, ".git"), "gitdir: /nonexistent\n"),
+		],
+		[
+			".git file is not UTF-8",
+			(_repo, worktree) => fs.writeFileSync(path.join(worktree, ".git"), Buffer.from([0xff, 0xfe])),
 		],
 	])("nested worktree whose %s still loads the enclosing checkout's AGENTS.md", async (_label, breakGitMetadata) => {
 		// Given a linked worktree nested in the primary checkout whose Git metadata is broken

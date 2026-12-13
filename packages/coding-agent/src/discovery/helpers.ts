@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { FileType, glob } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import type { VcsGitRepoInfo } from "@oh-my-pi/pi-natives";
 import {
 	CONFIG_DIR_NAME,
 	getAgentDir,
@@ -742,10 +743,16 @@ function isWithin(parent: string, child: string): boolean {
  * Real path of the git common dir of the checkout rooted exactly at `dir`, or
  * null. Git discovery walks up, so a broken or stale `.git` in `dir` resolves
  * an enclosing checkout; that answer belongs to another directory and is
- * rejected.
+ * rejected. Unreadable metadata (e.g. a `.git` file that is not UTF-8) makes
+ * `gitInfo` throw; it is no match either, so the walk keeps loading files.
  */
 async function realCommonDir(dir: string): Promise<string | null> {
-	const info = vcs.gitInfo(dir);
+	let info: VcsGitRepoInfo | null;
+	try {
+		info = vcs.gitInfo(dir);
+	} catch {
+		return null;
+	}
 	if (!info) return null;
 	// git writes realpath'd admin pointers; match them across symlinked
 	// prefixes (macOS /var -> /private/var).
