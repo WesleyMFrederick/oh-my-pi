@@ -29,7 +29,7 @@ function bundled(provider: string, id: string): Model {
 
 const model = bundled("anthropic", "claude-sonnet-4-5");
 const mini = bundled("openai", "gpt-4o-mini");
-const codex = bundled("openai-codex", "gpt-6.1-sol");
+const codex = bundled("openai-codex", "gpt-6.2-sol");
 const SONNET = `${model.provider}/${model.id}`;
 const MINI = `${mini.provider}/${mini.id}`;
 const CHAIN = { [SONNET]: [MINI] };

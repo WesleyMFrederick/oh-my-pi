@@ -988,7 +988,7 @@ describe("frame data budget", () => {
 	const budget = DEFAULT_FRAME_DATA_BYTES_BUDGET;
 	const highResFrames = Math.floor(budget / FRAME_DATA_BYTES_ESTIMATE);
 	const opus = getBundledModel("anthropic", "claude-opus-5-5");
-	const sol = getBundledModel("openai-codex", "gpt-6.1-sol");
+	const sol = getBundledModel("openai-codex", "gpt-6.2-sol");
 
 	it("gives the default 1568px shapes more of the same byte budget", () => {
 		const codex = { api: "openai-codex-responses", id: "gpt-6-astra" } as const;

@@ -140,10 +140,15 @@ export function modelLimitsFor(provider: string, model: string): { context?: num
 	return undefined;
 }
 
+/** Exclude rules grouped once by provider, so providers without rules skip every scan. */
+const excludeModelRules = Map.groupBy(behavior.excludeModels, rule => rule.provider);
+
 /** Whether a provider roster entry is a declared non-chat/unsupported SKU. */
 export function isExcludedModel(provider: string, model: string): boolean {
+	const providerRules = excludeModelRules.get(provider);
+	if (providerRules === undefined) return false;
 	const lower = model.toLowerCase();
-	return behavior.excludeModels.some(rule => rule.provider === provider && matchesList(rule.match, lower, lower));
+	return providerRules.some(rule => matchesList(rule.match, lower, lower));
 }
 
 /** Whether an exact upstream discovery mode is excluded from a provider's coding-model roster. */
