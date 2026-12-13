@@ -499,7 +499,10 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			// immediately (#10964). Likewise keep a prior row whose header-bearing
 			// models cannot be restored offline: rewriting it would drop them and
 			// mark the remainder fresh, while the untouched row keeps forcing a
-			// refetch that recovers them (#18227).
+			// refetch that recovers them (#18227). A row another build wrote (a
+			// re-keyed cache after an upgrade) is not re-persisted either: written
+			// under this build's key it would read back fresh and skip discovery
+			// for the retry window although no current roster was ever fetched.
 			const latestCache = readCacheForHeaderRestore<TApi>(cacheProviderId, ttlMs, now, dbPath);
 			const latestRestoredCache = latestCache
 				? restoreCachedModelHeaders(
@@ -539,6 +542,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
+				!(latestCache ?? cache)?.foreignPolicy &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
 				await writeModelCacheAsync(

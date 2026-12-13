@@ -200,3 +200,100 @@ describe("a roster saved by the build before the retirement rule", () => {
 		});
 	});
 });
+
+/** Re-keys this build's rows (payload and freshness) to the policy a build with `rulesHash` derived. */
+function rekeyCurrentRows(cacheDbPath: string, rulesHash: string): void {
+	const db = new Database(cacheDbPath);
+	try {
+		for (const table of ["model_cache", "model_cache_freshness"]) {
+			db.run(`UPDATE ${table} SET materialization_policy = replace(materialization_policy, ?, ?)`, [
+				`-${rules.hash}`,
+				`-${rulesHash}`,
+			]);
+		}
+	} finally {
+		db.close();
+	}
+}
+
+/** Rows stored under this build's policy, payload or freshness. */
+function currentPolicyRowCount(cacheDbPath: string): number {
+	const db = new Database(cacheDbPath, { readonly: true });
+	try {
+		return ["model_cache", "model_cache_freshness"].reduce(
+			(total, table) =>
+				total +
+				db
+					.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM ${table} WHERE materialization_policy LIKE ?`)
+					.get(`%-${rules.hash}%`)!.n,
+			0,
+		);
+	} finally {
+		db.close();
+	}
+}
+
+describe("a previous-policy roster that covered a failed refresh", () => {
+	it("Given only a previous-policy roster and a failed refresh, When the endpoint recovers inside the retry window, Then discovery runs again", async () => {
+		await withTempDir(async dir => {
+			// Given
+			const cacheDbPath = path.join(dir, "models.db");
+			const state = { healthy: false, calls: 0 };
+			const flaky = Object.assign(
+				async () => {
+					state.calls++;
+					return state.healthy
+						? Response.json({ models: [{ slug: "gpt-6.3-astra" }, { slug: "gpt-6.4-nova" }] })
+						: new Response("unavailable", { status: 503 });
+				},
+				{ preconnect() {} },
+			) as unknown as typeof globalThis.fetch;
+			const options = codexOptions(cacheDbPath, flaky);
+			const providerId = options.cacheProviderId ?? options.providerId;
+			seedPreviousBuildCache(providerId, cacheDbPath, Date.now());
+			const failed = await resolveProviderModels(options);
+			const failedIds = failed.models.map(model => model.id);
+			expect(failedIds).toContain("gpt-6.3-astra");
+			for (const id of RETIRED) expect(failedIds).not.toContain(id);
+			expect(state.calls).toBeGreaterThan(0);
+			// The previous build's roster covered the failure without becoming this build's fresh row.
+			expect(currentPolicyRowCount(cacheDbPath)).toBe(0);
+			expect(readModelCache(providerId, TTL_MS, Date.now, cacheDbPath)?.fresh).toBe(false);
+
+			// When
+			state.healthy = true;
+			state.calls = 0;
+			const recovered = await resolveProviderModels(options);
+
+			// Then
+			expect(state.calls).toBeGreaterThan(0);
+			expect(recovered.models.map(model => model.id)).toContain("gpt-6.4-nova");
+		});
+	});
+});
+
+describe("several previous-policy rosters", () => {
+	it("Given an older payload refreshed more recently than a newer payload, When starting offline, Then the most recently refreshed roster is served", async () => {
+		await withTempDir(async dir => {
+			// Given
+			const cacheDbPath = path.join(dir, "models.db");
+			const options = codexOptions(cacheDbPath, unavailable);
+			const providerId = options.cacheProviderId ?? options.providerId;
+			const now = Date.now();
+			const withAstra = [SURVIVOR, "gpt-6.3-astra"].map(codexModel);
+			// Policy B: payload written first, then an unchanged-roster refresh advances only its freshness.
+			writeModelCache(providerId, now - 3000, withAstra, true, "b", cacheDbPath);
+			writeModelCache(providerId, now - 1000, withAstra, true, "b", cacheDbPath);
+			rekeyCurrentRows(cacheDbPath, "previousb");
+			// Policy A: a different payload written between B's payload and B's refresh.
+			writeModelCache(providerId, now - 2000, [codexModel(SURVIVOR)], true, "a", cacheDbPath);
+			rekeyCurrentRows(cacheDbPath, "previousa");
+
+			// When
+			const result = await resolveProviderModels(options, "offline");
+
+			// Then
+			expect(result.models.map(model => model.id)).toContain("gpt-6.3-astra");
+		});
+	});
+});

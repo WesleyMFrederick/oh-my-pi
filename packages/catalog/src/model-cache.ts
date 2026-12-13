@@ -143,13 +143,18 @@ const CACHE_ROW_COLUMNS = `m.provider_id, m.version, m.materialization_policy, m
 // same schema and builder wrote (a rules or app-version change re-keys the cache):
 // an offline launch or failed refresh keeps the last discovered roster instead of
 // dropping to the bundled catalog. Such a row is never fresh (see parseCacheRow),
-// so the next online refresh replaces it with this build's row.
+// so the next online refresh replaces it with this build's row. Newest by the
+// time rowState reports: the freshness side row's while it still matches the
+// payload (an unchanged-roster refresh advances only that row), else the payload's.
 const PREFERRED_CACHE_ROW = `FROM wanted JOIN model_cache m ON m.rowid = COALESCE(
 	(SELECT rowid FROM model_cache WHERE provider_id = wanted.id AND materialization_policy = ?),
 	(SELECT rowid FROM model_cache WHERE provider_id = wanted.id AND materialization_policy = ?),
-	(SELECT rowid FROM model_cache WHERE provider_id = wanted.id AND version = ${CACHE_SCHEMA_VERSION}
-		AND materialization_policy LIKE '%:builder-${MODEL_MATERIALIZATION_VERSION}:rules-%'
-		ORDER BY updated_at DESC LIMIT 1))`;
+	(SELECT c.rowid FROM model_cache c LEFT JOIN model_cache_freshness cf
+		ON cf.provider_id = c.provider_id AND cf.materialization_policy = c.materialization_policy
+		WHERE c.provider_id = wanted.id AND c.version = ${CACHE_SCHEMA_VERSION}
+		AND c.materialization_policy LIKE '%:builder-${MODEL_MATERIALIZATION_VERSION}:rules-%'
+		ORDER BY CASE WHEN cf.payload_updated_at = c.updated_at THEN cf.updated_at ELSE c.updated_at END DESC
+		LIMIT 1))`;
 const CACHE_ROW_FROM = `${PREFERRED_CACHE_ROW} LEFT JOIN model_cache_freshness f
 	ON f.provider_id = m.provider_id AND f.materialization_policy = m.materialization_policy`;
 const SELECT_CACHE_ROWS = `SELECT ${CACHE_ROW_COLUMNS},

@@ -1,4 +1,4 @@
-import { isExcludedModel } from "./compat/behavior";
+import { isRetiredByExcludeRule } from "./compat/behavior";
 import { classifyModel } from "./compat/taxonomy";
 import { modelMatchesHost } from "./hosts";
 import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
@@ -68,15 +68,15 @@ export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvi
 }
 
 /**
- * Whether `provider/modelId` names an `exclude-models` id this build no longer
- * bundles: a retired model that live discovery (direct or through a gateway)
- * and saved caches must never serve again.
- * Contract: excluded ids the bundle still carries (dedicated runner rows, such
- * as xAI's transcription model) are not retired; the rule only keeps them out
- * of the generic discovery path.
+ * Whether `provider/modelId` names an `exclude-models retired=#true` id this
+ * build no longer bundles: a retired model that live discovery (direct or
+ * through a gateway) and saved caches must never serve again.
+ * Contract: plain `exclude-models` ids are not retired here (they shape the
+ * bundle and rule-aware discovery filters only), and neither are retired ids
+ * the bundle still carries.
  */
 export function isRetiredModel(provider: string, modelId: string): boolean {
-	return isExcludedModel(provider, modelId) && getProviderModels(provider)?.get(modelId) === undefined;
+	return isRetiredByExcludeRule(provider, modelId) && getProviderModels(provider)?.get(modelId) === undefined;
 }
 
 /** Resolve a `<provider>/<model-id>` spec (e.g. a CLI `--model` value) to a bundled model; throws when malformed or unknown. */
