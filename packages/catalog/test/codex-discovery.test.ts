@@ -210,9 +210,12 @@ describe("Codex model discovery", () => {
 		// Given: the backend still advertises Sol 6.1 under its plain and worker slugs.
 		const slugs = ["gpt-6.1-sol", "gpt-6.1-sol-wm", "gpt-6.3-astra"];
 		// When
-		const byId = await discover(slugs.map(slug => ({ slug })));
+		const result = await resolveCodex(stubFetch(() => Response.json({ models: slugs.map(slug => ({ slug })) })));
 		// Then: neither slug is registered, and the `-wm` row does not re-create the plain route.
-		expect([...byId.keys()]).toEqual(["gpt-6.3-astra"]);
+		const ids = result.models.map(model => model.id);
+		expect(ids).toContain("gpt-6.3-astra");
+		expect(ids).not.toContain("gpt-6.1-sol");
+		expect(ids).not.toContain("gpt-6.1-sol-wm");
 	});
 
 	it("Given the bundled catalog, When listing Codex models, Then retired GPT-6.1 Sol is absent", () => {

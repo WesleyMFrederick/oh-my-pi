@@ -421,6 +421,46 @@ describe("ModelRegistry", () => {
 			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
 		});
 
+		test("Given a pi-native Codex gateway still listing retired GPT-6.1 Sol, When refreshing online, Then neither Sol route is served or cached", async () => {
+			// Given: the gateway roster advertises both retired Sol routes beside a live model.
+			const gatewayRow = (id: string) =>
+				row("openai-codex", id, "openai-codex-responses", "https://chatgpt.com/backend-api", {
+					contextWindow: 272_000,
+					maxTokens: 128_000,
+				});
+			const retired = ["gpt-6.1-sol", "gpt-6.1-sol-wm"];
+			const rosterGateway = "http://localhost:4001";
+			const { fetch } = routes({
+				[`${rosterGateway}/v1/pi/models`]: {
+					models: [...retired, "gpt-6.3-astra"].map(id => toPiNativeModelSpec(gatewayRow(id))),
+				},
+			});
+			const registry = create(
+				{ "openai-codex": { baseUrl: rosterGateway, apiKey: "gateway-token", transport: "pi-native" } },
+				{ fetch, cacheDbPath: cacheDb },
+			);
+
+			// When
+			await registry.refreshProvider("openai-codex", "online");
+
+			// Then: the served list keeps Astra only.
+			const served = providerModels(registry, "openai-codex").map(model => model.id);
+			expect(served).toContain("gpt-6.3-astra");
+			for (const id of retired) expect(served).not.toContain(id);
+			// Then: the rows the refresh saved (raw, before any read-side filter) omit Sol too.
+			const db = new Database(cacheDb, { readonly: true });
+			try {
+				const saved = db
+					.query<{ models: string }, [string]>("SELECT models FROM model_cache WHERE provider_id LIKE ?")
+					.all("openai-codex%")
+					.flatMap(cached => (JSON.parse(cached.models) as { id: string }[]).map(model => model.id));
+				expect(saved).toContain("gpt-6.3-astra");
+				for (const id of retired) expect(saved).not.toContain(id);
+			} finally {
+				db.close();
+			}
+		});
+
 		test("provider base URL ignores a judge row's own endpoint after discovery (#20581)", async () => {
 			// OpenCode Go lists its Jev judge (on the Console System One endpoint) ahead of
 			// chat rows; the usage probe must still read the chat base URL.

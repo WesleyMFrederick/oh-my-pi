@@ -16,9 +16,8 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { isExcludedModel } from "./compat/behavior";
 import rules from "./compat/rules.json" with { type: "json" };
-import { type GeneratedProvider, getBundledModel } from "./models";
+import { isRetiredModel } from "./models";
 import type { Api, Model } from "./types";
 
 // Rows persist fully materialized Models so compatible warm-cache reads do not
@@ -945,18 +944,6 @@ function prepareCompatCopy(anchor: Record<string, unknown>): CompatCopy {
 	};
 }
 
-/**
- * Whether a cached row names an `exclude-models` id this build no longer ships.
- * Excluded ids the bundle still carries (dedicated runner rows, such as
- * xAI's transcription model) stay: the rule only keeps them out of discovery.
- */
-function isRetiredCachedModel(model: Model<Api>): boolean {
-	return (
-		isExcludedModel(model.provider, model.id) &&
-		getBundledModel(model.provider as GeneratedProvider, model.id) === undefined
-	);
-}
-
 function parseMaterializedModels<TApi extends Api>(serialized: string, policy: string): Model<TApi>[] | null {
 	try {
 		const parsed: unknown = JSON.parse(serialized);
@@ -984,7 +971,8 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 		// cache saved before a model was retired must not bring it back; copy the
 		// array only when a row is actually dropped.
 		const models = parsed as Model<TApi>[];
-		return models.some(isRetiredCachedModel) ? models.filter(model => !isRetiredCachedModel(model)) : models;
+		const retired = (model: Model<TApi>) => isRetiredModel(model.provider, model.id);
+		return models.some(retired) ? models.filter(model => !retired(model)) : models;
 	} catch {
 		return null;
 	}

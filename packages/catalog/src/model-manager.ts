@@ -9,6 +9,7 @@ import {
 	getBundledModelSliceHash,
 	getBundledProviderModelHash,
 	isBundledModelSlice,
+	isRetiredModel,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
 import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
@@ -599,14 +600,22 @@ async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
 	}
 }
 
-/** The endpoint's catalog (`models: null` when it answered none), and why it threw, if it did. */
+/**
+ * The endpoint's catalog (`models: null` when it answered none), and why it threw, if it did.
+ * Contract: retired rows ({@link isRetiredModel}) are dropped here, so neither the served
+ * roster nor the cache this refresh writes carries a model the endpoint still advertises.
+ */
 async function fetchDynamicModels<TApi extends Api>(
 	fetcher: (signal?: AbortSignal) => Promise<readonly ModelSpec<TApi>[] | null>,
 	signal?: AbortSignal,
 ): Promise<{ models: DiscoveredModelSet<TApi> | null; error?: string }> {
 	try {
 		const models = await fetcher(signal);
-		return { models: models === null ? null : await buildDiscoveredModelSpecs<TApi>(models) };
+		if (models === null) return { models: null };
+		const retired = (spec: ModelSpec<TApi>) => isRetiredModel(spec.provider, spec.id);
+		// Copy only when a row is actually dropped.
+		const live = models.some(retired) ? models.filter(spec => !retired(spec)) : models;
+		return { models: await buildDiscoveredModelSpecs<TApi>(live) };
 	} catch (error) {
 		return { models: null, error: error instanceof Error ? error.message : String(error) };
 	}

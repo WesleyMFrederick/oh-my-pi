@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Removed `openai-codex/gpt-6.1-sol` (and its `-wm` worker route) from the bundled catalog and from live Codex discovery; it no longer shows in any model list. Model caches saved by earlier versions no longer bring it back, offline or when a model-list refresh fails.
+- Removed `openai-codex/gpt-6.1-sol` (and its `-wm` worker route) from the bundled catalog, from live Codex discovery, and from auth-gateway (`transport: pi-native`) rosters that still list it; it no longer shows in any model list. Model caches saved by earlier versions no longer bring it back, offline or when a model-list refresh fails.
 
 ### Fixed
 
