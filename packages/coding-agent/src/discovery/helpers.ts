@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileType, glob } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import type { VcsGitRepoInfo } from "@oh-my-pi/pi-natives";
 import {
 	CONFIG_DIR_NAME,
 	getAgentDir,
@@ -738,6 +740,50 @@ function isWithin(parent: string, child: string): boolean {
 }
 
 /**
+ * Real path of the git common dir of the checkout rooted exactly at `dir`, or
+ * null. Git discovery walks up, so a broken or stale `.git` in `dir` resolves
+ * an enclosing checkout; that answer belongs to another directory and is
+ * rejected. Unreadable metadata (e.g. a `.git` file that is not UTF-8) makes
+ * `gitInfo` throw; it is no match either, so the walk keeps loading files.
+ */
+async function realCommonDir(dir: string): Promise<string | null> {
+	let info: VcsGitRepoInfo | null;
+	try {
+		info = vcs.gitInfo(dir);
+	} catch {
+		return null;
+	}
+	if (!info) return null;
+	// git writes realpath'd admin pointers; match them across symlinked
+	// prefixes (macOS /var -> /private/var).
+	const real = (p: string) => fs.promises.realpath(p).catch(() => path.resolve(p));
+	const [realDir, realRoot] = await Promise.all([real(dir), real(info.repoRoot)]);
+	if (!samePath(realDir, realRoot)) return null;
+	return real(info.commonDir);
+}
+
+/**
+ * Return the topmost ancestor of `repoRoot` (up to and including `boundary`)
+ * that is a checkout of the same repository (same git common dir), or null.
+ * Topmost handles worktree-in-worktree chains.
+ */
+async function findEnclosingSameRepoCheckout(repoRoot: string, boundary: string): Promise<string | null> {
+	const ownCommonDir = await realCommonDir(repoRoot);
+	if (ownCommonDir === null) return null;
+	let enclosing: string | null = null;
+	let current = repoRoot;
+	while (!samePath(current, boundary)) {
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+		const entries = await readDirEntries(current);
+		if (!entries.some(entry => entry.name === ".git")) continue;
+		if ((await realCommonDir(current)) === ownCommonDir) enclosing = current;
+	}
+	return enclosing;
+}
+
+/**
  * Load standalone context files (e.g. AGENTS.md, CLAUDE.md) by walking up from
  * cwd. Shared across providers whose files live in project root rather than
  * config directories (which their own providers handle).
@@ -752,11 +798,22 @@ function isWithin(parent: string, child: string): boolean {
  * config directories (`repo/.agents/`, `~/.codex/`) owned by other providers.
  * The project root itself (the repository root, or cwd without one) is exempt,
  * so a repository cloned to `~/.dotfiles` still loads its own files.
+ *
+ * With `skipEnclosingSameRepoCheckout` (default false), a linked worktree
+ * nested inside another checkout of the same repository (e.g.
+ * `repo/.worktrees/wq`) skips that checkout's files and everything between:
+ * they are the same project at another revision, a duplicate copy. The walk
+ * continues above that checkout, so workspace files still load. A different
+ * repository nested in a checkout, or a worktree whose Git metadata does not
+ * resolve to its own root, still loads the enclosing files. Tracked files
+ * (AGENTS.md, CLAUDE.md) set it; untracked extras such as AGENTS.local.md
+ * exist only in the checkout that holds them, so they leave it off.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
 	providerId: string,
 	fileName: string,
+	options: { skipEnclosingSameRepoCheckout?: boolean } = {},
 ): Promise<LoadResult<ContextFile>> {
 	const items: ContextFile[] = [];
 	const warnings: string[] = [];
@@ -772,13 +829,19 @@ export async function loadStandaloneContextFiles(
 	const includeBoundary = repoRoot === null ? cwdIsUnderHome : !samePath(boundary, home) || repoIsHome;
 	const excludeHome = scanToHome;
 	const projectRoot = repoRoot ?? cwd;
+	const enclosing =
+		options.skipEnclosingSameRepoCheckout && repoRoot !== null && !samePath(boundary, repoRoot)
+			? await findEnclosingSameRepoCheckout(repoRoot, boundary)
+			: null;
 
 	let current = cwd;
 	while (true) {
 		const atBoundary = samePath(current, boundary);
 		const atHome = excludeHome && samePath(current, home);
 		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
-		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
+		const inSameRepoCheckout =
+			repoRoot !== null && enclosing !== null && !isWithin(repoRoot, current) && isWithin(enclosing, current);
+		if (!(atHome || isConfigDir || inSameRepoCheckout || (atBoundary && !includeBoundary))) {
 			const candidate = path.join(current, fileName);
 			const content = await readFile(candidate);
 
