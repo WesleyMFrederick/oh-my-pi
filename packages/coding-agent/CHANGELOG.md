@@ -32,6 +32,7 @@
 - Quoted `xd://<tool>` placeholders in system prompt help to avoid HTTP 429 responses from Antigravity Gemini when tool devices are mounted.
 - Reworded the eval commit instructions to avoid an Antigravity Gemini HTTP 429 triggered by the previous wording.
 - Kept Antigravity CLI Gemini tool descriptions in provider schemas by default to avoid HTTP 429 responses with the full inline inventory.
+- Fixed a session in a git worktree nested inside the same repository's main checkout loading that checkout's AGENTS.md/CLAUDE.md as a second copy of the project's context files; workspace files above the checkout still load.
 ### Changed
 
 - The install scripts and the automatic WebKit install accept a release only when its signed build manifest verifies against Stencil's release key, taking the download's checksum from it; the install scripts now need `openssl` on macOS and Linux ([#22419](https://github.com/can1357/oh-my-pi/pull/22419) by [@H4vC](https://github.com/H4vC))

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { FileType, glob } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import {
 	CONFIG_DIR_NAME,
 	getAgentDir,
@@ -737,6 +738,36 @@ function isWithin(parent: string, child: string): boolean {
 	);
 }
 
+/** Real path of the git common dir owning `dir`, or null outside any repo. */
+async function realCommonDir(dir: string): Promise<string | null> {
+	const commonDir = vcs.gitInfo(dir)?.commonDir;
+	if (!commonDir) return null;
+	// git writes realpath'd admin pointers; match them across symlinked
+	// prefixes (macOS /var -> /private/var).
+	return fs.promises.realpath(commonDir).catch(() => path.resolve(commonDir));
+}
+
+/**
+ * Return the topmost ancestor of `repoRoot` (up to and including `boundary`)
+ * that is a checkout of the same repository (same git common dir), or null.
+ * Topmost handles worktree-in-worktree chains.
+ */
+async function findEnclosingSameRepoCheckout(repoRoot: string, boundary: string): Promise<string | null> {
+	const ownCommonDir = await realCommonDir(repoRoot);
+	if (ownCommonDir === null) return null;
+	let enclosing: string | null = null;
+	let current = repoRoot;
+	while (!samePath(current, boundary)) {
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+		const entries = await readDirEntries(current);
+		if (!entries.some(entry => entry.name === ".git")) continue;
+		if ((await realCommonDir(current)) === ownCommonDir) enclosing = current;
+	}
+	return enclosing;
+}
+
 /**
  * Load standalone context files (e.g. AGENTS.md, CLAUDE.md) by walking up from
  * cwd. Shared across providers whose files live in project root rather than
@@ -752,6 +783,12 @@ function isWithin(parent: string, child: string): boolean {
  * config directories (`repo/.agents/`, `~/.codex/`) owned by other providers.
  * The project root itself (the repository root, or cwd without one) is exempt,
  * so a repository cloned to `~/.dotfiles` still loads its own files.
+ *
+ * A linked worktree nested inside another checkout of the same repository
+ * (e.g. `repo/.worktrees/wq`) skips that checkout's files and everything
+ * between: they are the same project at another revision, a duplicate copy.
+ * The walk continues above that checkout, so workspace files still load. A
+ * different repository nested in a checkout still loads the enclosing files.
  */
 export async function loadStandaloneContextFiles(
 	ctx: LoadContext,
@@ -772,13 +809,19 @@ export async function loadStandaloneContextFiles(
 	const includeBoundary = repoRoot === null ? cwdIsUnderHome : !samePath(boundary, home) || repoIsHome;
 	const excludeHome = scanToHome;
 	const projectRoot = repoRoot ?? cwd;
+	const enclosing =
+		repoRoot !== null && !samePath(boundary, repoRoot)
+			? await findEnclosingSameRepoCheckout(repoRoot, boundary)
+			: null;
 
 	let current = cwd;
 	while (true) {
 		const atBoundary = samePath(current, boundary);
 		const atHome = excludeHome && samePath(current, home);
 		const isConfigDir = path.basename(current).startsWith(".") && !samePath(current, projectRoot);
-		if (!(atHome || isConfigDir || (atBoundary && !includeBoundary))) {
+		const inSameRepoCheckout =
+			repoRoot !== null && enclosing !== null && !isWithin(repoRoot, current) && isWithin(enclosing, current);
+		if (!(atHome || isConfigDir || inSameRepoCheckout || (atBoundary && !includeBoundary))) {
 			const candidate = path.join(current, fileName);
 			const content = await readFile(candidate);
 
