@@ -4,15 +4,15 @@ import { isRecord, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 
 const READ_BYTES = 64 * 1024;
-// Undelivered bytes on disk; fits a maximum (64 MiB) v2 logical frame, about 87 MiB of chunk lines.
-const DEFAULT_MAX_SPOOL_BYTES = 128 * 1024 * 1024;
+// Undelivered bytes on disk at each multiple of which a growing backlog is logged; the spool itself has no cap.
+const DEFAULT_WARN_SPOOL_BYTES = 128 * 1024 * 1024;
 // Appends move to a fresh spool file at this size, so delivered bytes are freed while a reader lags.
 const DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CLOSE_STALL_MS = 30_000;
 
 export interface RpcOutputWriterOptions {
-	/** Maximum undelivered bytes held on disk. */
-	maxSpoolBytes?: number;
+	/** Undelivered bytes on disk at each new multiple of which a warning is logged. Never fails the output. */
+	warnSpoolBytes?: number;
 	/** Spool file size at which appends move to a new file. */
 	segmentBytes?: number;
 	/** Once closing, how long delivery may make no progress before it fails. */
@@ -157,7 +157,12 @@ interface Spool {
 	written: number;
 }
 
-/** Synchronous event producers spill to disk while the RPC reader applies backpressure. */
+/**
+ * Synchronous event producers spill to disk while the RPC reader applies backpressure. The spool has no size cap, so
+ * a slow reader never fails the output: every lossless frame is delivered in order, and superseded or mergeable
+ * stream frames are coalesced while held. Only a spool I/O error, a closed or errored sink, or a reader that stops
+ * draining during {@link close} fails it.
+ */
 export class RpcOutputWriter {
 	/** Oldest first: the pump reads the head, appends go to the tail. */
 	readonly #spools: Spool[] = [];
@@ -170,10 +175,12 @@ export class RpcOutputWriter {
 	/**
 	 * Latest merged increment or snapshot per stream, held back unencoded while output is backlogged. Each stays held
 	 * across frames of other streams until the next frame of its own stream, a lossless frame naming its stream as a
-	 * barrier, the backlog draining, or close.
+	 * barrier, the backlog draining (one at a time, while the reader keeps accepting), or close.
 	 */
 	readonly #held = new Map<string, HeldFrame>();
-	readonly #maxSpoolBytes: number;
+	readonly #warnSpoolBytes: number;
+	/** Multiple of `#warnSpoolBytes` last logged; reset once the backlog drains. */
+	#warnedLevel = 0;
 	readonly #segmentBytes: number;
 	readonly #closeStallMs: number;
 	#closeTimer: NodeJS.Timeout | undefined;
@@ -184,7 +191,7 @@ export class RpcOutputWriter {
 		private readonly onFailure: (error: Error) => void,
 		options: RpcOutputWriterOptions = {},
 	) {
-		this.#maxSpoolBytes = options.maxSpoolBytes ?? DEFAULT_MAX_SPOOL_BYTES;
+		this.#warnSpoolBytes = options.warnSpoolBytes ?? DEFAULT_WARN_SPOOL_BYTES;
 		this.#segmentBytes = options.segmentBytes ?? DEFAULT_SEGMENT_BYTES;
 		this.#closeStallMs = options.closeStallMs ?? DEFAULT_CLOSE_STALL_MS;
 		sink.on("drain", this.#onDrain);
@@ -300,14 +307,20 @@ export class RpcOutputWriter {
 
 	/** Writes held frames in insertion order: every one, or only those of the streams `barriers` name. */
 	#releaseHeld(barriers?: readonly string[]): void {
-		if (this.#held.size === 0) return;
-		if (!barriers) {
-			for (const held of this.#held.values()) this.#emit(held.encode());
-			this.#held.clear();
-			return;
-		}
 		for (const [key, held] of this.#held) {
-			if (!barriers.some(barrier => key === barrier || key.startsWith(`${barrier}:`))) continue;
+			if (barriers && !barriers.some(barrier => key === barrier || key.startsWith(`${barrier}:`))) continue;
+			this.#held.delete(key);
+			this.#emit(held.encode());
+		}
+	}
+
+	/**
+	 * Writes held frames in insertion order while the reader keeps accepting them. Once it blocks again the rest stay
+	 * held, still replaceable by newer frames of their streams, until the next drain.
+	 */
+	#releaseHeldWhileAccepting(): void {
+		for (const [key, held] of this.#held) {
+			if (this.#backlogged || this.#failure) return;
 			this.#held.delete(key);
 			this.#emit(held.encode());
 		}
@@ -328,9 +341,6 @@ export class RpcOutputWriter {
 
 	#append(line: string): void {
 		const bytes = Buffer.from(line);
-		// Check before allocating or writing: a frame over the limit is never partly spooled.
-		if (bytes.length > this.#maxSpoolBytes - this.#unread)
-			throw new Error(`RPC output spool limit of ${this.#maxSpoolBytes} undelivered bytes exceeded`);
 		let spool = this.#spools.at(-1);
 		if (!spool || spool.written >= this.#segmentBytes) {
 			const dir = TempDir.createSync("omp-rpc-output-");
@@ -353,6 +363,11 @@ export class RpcOutputWriter {
 			offset += written;
 			spool.written += written;
 			this.#unread += written;
+		}
+		const level = Math.floor(this.#unread / this.#warnSpoolBytes);
+		if (level > this.#warnedLevel) {
+			this.#warnedLevel = level;
+			logger.warn("RPC output backlog growing", { unreadBytes: this.#unread });
 		}
 	}
 
@@ -390,10 +405,10 @@ export class RpcOutputWriter {
 			this.#fail(error);
 		} finally {
 			this.#pumping = false;
-			// The backlog drained: held frames must not wait for the next frame.
+			// The backlog drained: held frames must not wait for the next frame of their stream.
 			if (!this.#backlogged && !this.#failure) {
 				try {
-					this.#releaseHeld();
+					this.#releaseHeldWhileAccepting();
 				} catch (error) {
 					this.#fail(error);
 				}
@@ -407,6 +422,7 @@ export class RpcOutputWriter {
 		if (index < 0) return;
 		this.#spools.splice(index, 1);
 		this.#unread -= spool.written - spool.read;
+		if (!this.#spools.length) this.#warnedLevel = 0;
 		try {
 			fs.closeSync(spool.fd);
 		} finally {
