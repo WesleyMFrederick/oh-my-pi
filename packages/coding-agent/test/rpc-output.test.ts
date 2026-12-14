@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { Writable } from "node:stream";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder, RpcFrameEncoder } from "../src/modes/rpc/rpc-frame";
-import { RpcOutputWriter, streamDeltaOf } from "../src/modes/rpc/rpc-output";
+import { RpcOutputWriter, streamBarrierOf, streamDeltaOf } from "../src/modes/rpc/rpc-output";
 
 afterEach(() => {
 	mock.restore();
@@ -104,7 +104,7 @@ it("delivers ordered v1 and chunked v2 frames through a slow sink before close c
 	expect(errors).toEqual([]);
 });
 
-it("merges streamed increments per block while the reader lags, keeping every other frame in order", async () => {
+it("merges streamed increments per block while the reader lags, keeping order within each stream", async () => {
 	const chunks: Buffer[] = [];
 	// Every write reports backpressure and completes only after the synchronous event burst below.
 	const sink = new Writable({
@@ -122,7 +122,7 @@ it("merges streamed increments per block while the reader lags, keeping every ot
 	const output = (frame: object) => {
 		const delta = streamDeltaOf(frame, encode);
 		if (delta) writer.writeDelta(delta);
-		else writer.write(encode(frame));
+		else writer.write(encode(frame), streamBarrierOf(frame));
 	};
 	const update = (messageId: string, type: string, contentIndex: number, text: string, delta: string) => {
 		const partial = { role: "assistant", content: [{ type: "text", text }] };
@@ -167,12 +167,13 @@ it("merges streamed increments per block while the reader lags, keeping every ot
 		.trimEnd()
 		.split("\n")
 		.map(line => JSON.parse(line));
+	// The subagent's held increment stays held across the other stream's frames until close.
 	expect(frames).toEqual([
 		{ type: "ready" },
 		update("m1", "text_delta", 0, "hello world", "hello world"),
-		subagentUpdate("a", "HELLO WORLD", "HELLO WORLD"),
-		update("m1", "thinking_delta", 1, "hello world", "t"),
 		{ type: "tool_execution_start" },
+		update("m1", "thinking_delta", 1, "hello world", "t"),
+		subagentUpdate("a", "HELLO WORLD", "HELLO WORLD"),
 		update("m1", "text_delta", 0, "hello world!", "!"),
 	]);
 });

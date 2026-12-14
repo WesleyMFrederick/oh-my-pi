@@ -84,7 +84,7 @@ export function streamDeltaOf(frame: object, encode: (frame: object) => Iterable
 		const increment = deltaEventOf(event);
 		if (!increment || !isRecord(event)) return undefined;
 		return {
-			key: `subagent:${payload.id}`,
+			key: `subagent:${payload.id}:message`,
 			...increment,
 			encode: delta =>
 				encode(
@@ -101,8 +101,9 @@ export function streamDeltaOf(frame: object, encode: (frame: object) => Iterable
 }
 
 /**
- * The superseding snapshot a session `tool_execution_update` or forwarded subagent `tool_execution_update` carries,
- * or `undefined` for any other frame. Each update holds the tool's full progress, so it replaces earlier ones.
+ * The superseding snapshot a session `tool_execution_update`, forwarded subagent `tool_execution_update`, or
+ * `subagent_progress` carries, or `undefined` for any other frame. Each one holds the full progress of its tool or
+ * subagent, so it replaces earlier ones.
  */
 export function streamSnapshotOf(
 	frame: object,
@@ -112,6 +113,11 @@ export function streamSnapshotOf(
 	if (frame.type === "tool_execution_update" && typeof frame.toolCallId === "string") {
 		return { key: `tool:${frame.toolCallId}`, encode: () => encode(frame) };
 	}
+	if (frame.type === "subagent_progress" && isRecord(frame.payload)) {
+		const progress = frame.payload.progress;
+		if (!isRecord(progress) || typeof progress.id !== "string") return undefined;
+		return { key: `subagent:${progress.id}:progress`, encode: () => encode(frame) };
+	}
 	if (frame.type === "subagent_event" && isRecord(frame.payload) && typeof frame.payload.id === "string") {
 		const update = frame.payload.event;
 		if (!isRecord(update) || update.type !== "tool_execution_update" || typeof update.toolCallId !== "string")
@@ -119,6 +125,28 @@ export function streamSnapshotOf(
 		return { key: `subagent:${frame.payload.id}:tool:${update.toolCallId}`, encode: () => encode(frame) };
 	}
 	return undefined;
+}
+
+/**
+ * The stream key prefixes a frame written with {@link RpcOutputWriter.write} must follow: held increments and
+ * snapshots of those streams are written before it. A tool's or message's own frames (such as its end) follow that
+ * tool's or message's stream; a subagent's lifecycle frame follows every stream of that subagent.
+ */
+export function streamBarrierOf(frame: object): string[] {
+	if (!isRecord(frame)) return [];
+	if (frame.type === "subagent_event" && isRecord(frame.payload) && typeof frame.payload.id === "string") {
+		const event = frame.payload.event;
+		if (isRecord(event) && typeof event.toolCallId === "string")
+			return [`subagent:${frame.payload.id}:tool:${event.toolCallId}`];
+		return [`subagent:${frame.payload.id}:message`];
+	}
+	if (frame.type === "subagent_lifecycle" && isRecord(frame.payload) && typeof frame.payload.id === "string") {
+		return [`subagent:${frame.payload.id}`];
+	}
+	const barriers: string[] = [];
+	if (typeof frame.toolCallId === "string") barriers.push(`tool:${frame.toolCallId}`);
+	if (typeof frame.messageId === "string") barriers.push(`message:${frame.messageId}`);
+	return barriers;
 }
 
 interface Spool {
@@ -139,7 +167,11 @@ export class RpcOutputWriter {
 	#pendingWrites = 0;
 	#failure: Error | undefined;
 	#closing = false;
-	/** Latest merged increment or snapshot per stream, held back unencoded while output is backlogged. */
+	/**
+	 * Latest merged increment or snapshot per stream, held back unencoded while output is backlogged. Each stays held
+	 * across frames of other streams until the next frame of its own stream, a lossless frame naming its stream as a
+	 * barrier, the backlog draining, or close.
+	 */
 	readonly #held = new Map<string, HeldFrame>();
 	readonly #maxSpoolBytes: number;
 	readonly #segmentBytes: number;
@@ -161,10 +193,15 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
-	write(frames: Iterable<string>): void {
+	/**
+	 * Writes lossless frames. Held increments and snapshots whose key equals a barrier, or starts with a barrier and
+	 * `:`, are written first; other held frames stay held. Order is kept within a stream and between a stream and its
+	 * own lossless frames (its end, its subagent's lifecycle); frames of different streams may be reordered.
+	 */
+	write(frames: Iterable<string>, barriers: readonly string[] = []): void {
 		if (this.#failure || this.#closing) return;
 		try {
-			this.#releaseHeld();
+			if (barriers.length) this.#releaseHeld(barriers);
 			this.#emit(frames);
 		} catch (error) {
 			this.#fail(error);
@@ -173,9 +210,10 @@ export class RpcOutputWriter {
 
 	/**
 	 * Writes a streamed increment. While output is backlogged, consecutive increments of the same block merge into
-	 * one held frame (concatenated `delta`, latest snapshots) that is written before any other frame or once the
-	 * backlog drains, so the spool never stores a full snapshot per token. Increments of different streams may be
-	 * reordered relative to each other; order within a stream and against every other frame is kept.
+	 * one held frame (concatenated `delta`, latest snapshots), so the spool never stores a full snapshot per token.
+	 * The held frame is written before the next frame of its stream, before a lossless frame naming its stream as a
+	 * barrier, or once the backlog drains. Order is kept within a stream and against that stream's own lossless
+	 * frames; frames of different streams may be reordered.
 	 */
 	writeDelta(update: RpcStreamDelta): void {
 		if (this.#failure || this.#closing) return;
@@ -208,9 +246,9 @@ export class RpcOutputWriter {
 
 	/**
 	 * Writes a superseding snapshot. While output is backlogged only the latest snapshot per stream is held, and it is
-	 * written before any other frame or once the backlog drains; superseded ones are never encoded. Snapshots and
-	 * increments of different streams may be reordered relative to each other; order within a stream and against every
-	 * other frame is kept.
+	 * written before a lossless frame naming its stream as a barrier or once the backlog drains; superseded ones are
+	 * never encoded. Order is kept within a stream and against that stream's own lossless frames; frames of different
+	 * streams may be reordered.
 	 */
 	writeSnapshot(snapshot: RpcStreamSnapshot): void {
 		if (this.#failure || this.#closing) return;
@@ -260,10 +298,19 @@ export class RpcOutputWriter {
 		}
 	}
 
-	#releaseHeld(): void {
+	/** Writes held frames in insertion order: every one, or only those of the streams `barriers` name. */
+	#releaseHeld(barriers?: readonly string[]): void {
 		if (this.#held.size === 0) return;
-		for (const held of this.#held.values()) this.#emit(held.encode());
-		this.#held.clear();
+		if (!barriers) {
+			for (const held of this.#held.values()) this.#emit(held.encode());
+			this.#held.clear();
+			return;
+		}
+		for (const [key, held] of this.#held) {
+			if (!barriers.some(barrier => key === barrier || key.startsWith(`${barrier}:`))) continue;
+			this.#held.delete(key);
+			this.#emit(held.encode());
+		}
 	}
 
 	#write(bytes: string | Uint8Array): void {
