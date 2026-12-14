@@ -33,11 +33,21 @@ export interface RpcStreamDelta {
 	encode(delta: string): Iterable<string>;
 }
 
-interface HeldDelta {
-	type: string;
-	contentIndex: number;
-	delta: string;
-	lines: Iterable<string>;
+/**
+ * A frame that fully supersedes the previous one of the same key, such as a tool's progress update. While the reader
+ * lags only the latest one per key is kept, so the spool never stores a snapshot that a later one replaces.
+ */
+export interface RpcStreamSnapshot {
+	/** The stream the snapshot belongs to; snapshots of different streams never replace each other. */
+	key: string;
+	/** Encodes this snapshot's frame; never called for a snapshot superseded while held. */
+	encode(): Iterable<string>;
+}
+
+interface HeldFrame {
+	/** Set for a held streamed increment; later increments of the same block merge into it. */
+	increment?: { type: string; contentIndex: number; delta: string };
+	encode(): Iterable<string>;
 }
 
 function deltaEventOf(value: unknown): { type: string; contentIndex: number; delta: string } | undefined {
@@ -90,6 +100,27 @@ export function streamDeltaOf(frame: object, encode: (frame: object) => Iterable
 	return undefined;
 }
 
+/**
+ * The superseding snapshot a session `tool_execution_update` or forwarded subagent `tool_execution_update` carries,
+ * or `undefined` for any other frame. Each update holds the tool's full progress, so it replaces earlier ones.
+ */
+export function streamSnapshotOf(
+	frame: object,
+	encode: (frame: object) => Iterable<string>,
+): RpcStreamSnapshot | undefined {
+	if (!isRecord(frame)) return undefined;
+	if (frame.type === "tool_execution_update" && typeof frame.toolCallId === "string") {
+		return { key: `tool:${frame.toolCallId}`, encode: () => encode(frame) };
+	}
+	if (frame.type === "subagent_event" && isRecord(frame.payload) && typeof frame.payload.id === "string") {
+		const update = frame.payload.event;
+		if (!isRecord(update) || update.type !== "tool_execution_update" || typeof update.toolCallId !== "string")
+			return undefined;
+		return { key: `subagent:${frame.payload.id}:tool:${update.toolCallId}`, encode: () => encode(frame) };
+	}
+	return undefined;
+}
+
 interface Spool {
 	dir: TempDir;
 	file: BunFile;
@@ -108,8 +139,8 @@ export class RpcOutputWriter {
 	#pendingWrites = 0;
 	#failure: Error | undefined;
 	#closing = false;
-	/** Latest merged increment per stream, encoded, held back while output is backlogged. */
-	readonly #held = new Map<string, HeldDelta>();
+	/** Latest merged increment or snapshot per stream, held back unencoded while output is backlogged. */
+	readonly #held = new Map<string, HeldFrame>();
 	readonly #maxSpoolBytes: number;
 	readonly #segmentBytes: number;
 	readonly #closeStallMs: number;
@@ -150,22 +181,39 @@ export class RpcOutputWriter {
 		if (this.#failure || this.#closing) return;
 		try {
 			const held = this.#held.get(update.key);
-			if (held && held.type === update.type && held.contentIndex === update.contentIndex) {
-				held.delta += update.delta;
-				// Superseded lines are dropped unread; nothing has been emitted from them.
-				held.lines = update.encode(held.delta);
+			const increment = held?.increment;
+			if (held && increment && increment.type === update.type && increment.contentIndex === update.contentIndex) {
+				increment.delta += update.delta;
+				// Superseded frames are dropped unencoded; nothing has been emitted from them.
+				held.encode = () => update.encode(increment.delta);
 				return;
 			}
 			if (held) {
 				this.#held.delete(update.key);
-				this.#emit(held.lines);
+				this.#emit(held.encode());
 			}
 			if (this.#backlogged) {
 				const { type, contentIndex, delta } = update;
-				this.#held.set(update.key, { type, contentIndex, delta, lines: update.encode(delta) });
+				this.#held.set(update.key, { increment: { type, contentIndex, delta }, encode: () => update.encode(delta) });
 			} else {
 				this.#emit(update.encode(update.delta));
 			}
+		} catch (error) {
+			this.#fail(error);
+		}
+	}
+
+	/**
+	 * Writes a superseding snapshot. While output is backlogged only the latest snapshot per stream is held, and it is
+	 * written before any other frame or once the backlog drains; superseded ones are never encoded. Snapshots and
+	 * increments of different streams may be reordered relative to each other; order within a stream and against every
+	 * other frame is kept.
+	 */
+	writeSnapshot(snapshot: RpcStreamSnapshot): void {
+		if (this.#failure || this.#closing) return;
+		try {
+			if (this.#held.has(snapshot.key) || this.#backlogged) this.#held.set(snapshot.key, snapshot);
+			else this.#emit(snapshot.encode());
 		} catch (error) {
 			this.#fail(error);
 		}
@@ -211,7 +259,7 @@ export class RpcOutputWriter {
 
 	#releaseHeld(): void {
 		if (this.#held.size === 0) return;
-		for (const held of this.#held.values()) this.#emit(held.lines);
+		for (const held of this.#held.values()) this.#emit(held.encode());
 		this.#held.clear();
 	}
 
@@ -292,7 +340,7 @@ export class RpcOutputWriter {
 			this.#fail(error);
 		} finally {
 			this.#pumping = false;
-			// The backlog drained: held increments must not wait for the next frame.
+			// The backlog drained: held frames must not wait for the next frame.
 			if (!this.#backlogged && !this.#failure) {
 				try {
 					this.#releaseHeld();
