@@ -194,7 +194,10 @@ export class RpcOutputWriter {
 			}
 			if (this.#backlogged) {
 				const { type, contentIndex, delta } = update;
-				this.#held.set(update.key, { increment: { type, contentIndex, delta }, encode: () => update.encode(delta) });
+				this.#held.set(update.key, {
+					increment: { type, contentIndex, delta },
+					encode: () => update.encode(delta),
+				});
 			} else {
 				this.#emit(update.encode(update.delta));
 			}

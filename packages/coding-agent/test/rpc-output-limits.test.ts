@@ -140,7 +140,9 @@ it("coalesces superseded tool progress snapshots while the reader lags instead o
 	expect(frames.at(-1)?.type).toBe("tool_execution_end");
 	const indexOf = (frame: ToolProgressFrame | undefined) => Number(frame?.partialResult?.content[0].text);
 	const toolUpdates = frames.filter(frame => frame.type === "tool_execution_update").map(indexOf);
-	const subagentUpdates = frames.filter(frame => frame.type === "subagent_event").map(frame => indexOf(frame.payload?.event));
+	const subagentUpdates = frames
+		.filter(frame => frame.type === "subagent_event")
+		.map(frame => indexOf(frame.payload?.event));
 	expect(toolUpdates.at(-1)).toBe(399);
 	expect(subagentUpdates.at(-1)).toBe(399);
 	expect(toolUpdates.every((index, i) => i === 0 || index > toolUpdates[i - 1])).toBe(true);
