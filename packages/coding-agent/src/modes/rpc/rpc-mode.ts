@@ -103,7 +103,7 @@ import { RpcGoalController } from "./rpc-goal";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
-import { RpcOutputWriter, streamBarrierOf, streamDeltaOf, streamSnapshotOf } from "./rpc-output";
+import { RpcOutputWriter, streamDeltaOf, streamSnapshotOf } from "./rpc-output";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -1769,7 +1769,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		else {
 			const snapshot = streamSnapshotOf(obj, encodeFrames);
 			if (snapshot) outputWriter.writeSnapshot(snapshot);
-			else outputWriter.write(frameEncoder.encodeFrames(obj), streamBarrierOf(obj));
+			else outputWriter.write(frameEncoder.encodeFrames(obj), obj);
 		}
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);

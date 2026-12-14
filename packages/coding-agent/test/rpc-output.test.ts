@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { Writable } from "node:stream";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder, RpcFrameEncoder } from "../src/modes/rpc/rpc-frame";
-import { RpcOutputWriter, streamBarrierOf, streamDeltaOf } from "../src/modes/rpc/rpc-output";
+import { RpcOutputWriter, streamDeltaOf } from "../src/modes/rpc/rpc-output";
 
 afterEach(() => {
 	mock.restore();
@@ -122,7 +122,7 @@ it("merges streamed increments per block while the reader lags, keeping order wi
 	const output = (frame: object) => {
 		const delta = streamDeltaOf(frame, encode);
 		if (delta) writer.writeDelta(delta);
-		else writer.write(encode(frame), streamBarrierOf(frame));
+		else writer.write(encode(frame), frame);
 	};
 	const update = (messageId: string, type: string, contentIndex: number, text: string, delta: string) => {
 		const partial = { role: "assistant", content: [{ type: "text", text }] };
