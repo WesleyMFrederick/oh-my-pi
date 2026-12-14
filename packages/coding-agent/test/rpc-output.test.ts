@@ -148,6 +148,11 @@ it("merges streamed increments per block while the reader lags, keeping order wi
 		};
 	};
 
+	/** Lets the reader catch up until it has received `marker`. */
+	const delivered = async (marker: string) => {
+		while (!Buffer.concat(chunks).includes(marker)) await Bun.sleep(1);
+	};
+
 	output({ type: "ready" });
 	let text = "";
 	let sub = "";
@@ -157,9 +162,12 @@ it("merges streamed increments per block while the reader lags, keeping order wi
 		output(update("m1", "text_delta", 0, text, char));
 		output(subagentUpdate("a", sub, char.toUpperCase()));
 	}
+	// Merged increments go out directly once the reader catches up, never through the spool.
+	await delivered('"delta":"HELLO WORLD"');
 	output(update("m1", "thinking_delta", 1, text, "t"));
 	output({ type: "tool_execution_start" });
 	output(update("m1", "text_delta", 0, `${text}!`, "!"));
+	await delivered('"delta":"!"');
 	await writer.close();
 
 	const frames = Buffer.concat(chunks)
@@ -167,13 +175,13 @@ it("merges streamed increments per block while the reader lags, keeping order wi
 		.trimEnd()
 		.split("\n")
 		.map(line => JSON.parse(line));
-	// The subagent's held increment stays held across the other stream's frames until close.
+	// The held "!" waits behind the spooled tool frame of another stream until the backlog drains.
 	expect(frames).toEqual([
 		{ type: "ready" },
 		update("m1", "text_delta", 0, "hello world", "hello world"),
-		{ type: "tool_execution_start" },
-		update("m1", "thinking_delta", 1, "hello world", "t"),
 		subagentUpdate("a", "HELLO WORLD", "HELLO WORLD"),
+		update("m1", "thinking_delta", 1, "hello world", "t"),
+		{ type: "tool_execution_start" },
 		update("m1", "text_delta", 0, "hello world!", "!"),
 	]);
 });

@@ -9,6 +9,8 @@ const DEFAULT_MAX_SPOOL_BYTES = 128 * 1024 * 1024;
 // Appends move to a fresh spool file at this size, so delivered bytes are freed while a reader lags.
 const DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_CLOSE_STALL_MS = 30_000;
+// Merged streamed-increment text held in memory while the reader lags; the oldest held increment drops past it.
+const DEFAULT_MAX_HELD_BYTES = 8 * 1024 * 1024;
 
 export interface RpcOutputWriterOptions {
 	/** Maximum undelivered bytes held on disk. */
@@ -17,17 +19,23 @@ export interface RpcOutputWriterOptions {
 	segmentBytes?: number;
 	/** Once closing, how long delivery may make no progress before it fails. */
 	closeStallMs?: number;
+	/**
+	 * Maximum merged `delta` text of held streamed increments, measured as string length. Held frames never count
+	 * against `maxSpoolBytes`; past this budget the oldest held increments are dropped.
+	 */
+	maxHeldBytes?: number;
 }
 
 /**
  * One streamed increment of a content block. Increments of the same block concatenate, so while the reader lags
- * consecutive ones collapse into a single frame instead of queueing a full message snapshot per token. A held
- * increment is droppable: at the spool limit it is dropped, since its stream's end frame carries the final message.
+ * consecutive ones collapse into a single frame instead of queueing a full message snapshot per token. An increment
+ * is droppable: it never reaches the spool. While the reader lags it is held in memory, and it is dropped if the reader
+ * still lags when it must go out, or past the held budget; its stream's end frame carries the final message.
  */
 export interface RpcStreamDelta {
 	/** The message stream the increment belongs to; increments of different streams never merge. */
 	key: string;
-	/** The frame type a spool-limit report counts the increment's bytes under. */
+	/** The frame type a drop report counts the increment's bytes under. */
 	frameType: string;
 	type: string;
 	contentIndex: number;
@@ -38,7 +46,7 @@ export interface RpcStreamDelta {
 
 /**
  * A frame that fully supersedes the previous one of the same key, such as a tool's progress update. Snapshots are
- * never spooled: while the reader lags only the latest one per key is held, and its stream's end drops it.
+ * droppable and never spooled: while the reader lags only the latest one per key is held, and its stream's end drops it.
  */
 export interface RpcStreamSnapshot {
 	/** The stream the snapshot belongs to; snapshots of different streams never replace each other. */
@@ -47,9 +55,16 @@ export interface RpcStreamSnapshot {
 	encode(): Iterable<string>;
 }
 
+interface HeldIncrement {
+	frameType: string;
+	type: string;
+	contentIndex: number;
+	delta: string;
+}
+
 interface HeldFrame {
 	/** Set for a held streamed increment; later increments of the same block merge into it. Unset for a snapshot. */
-	increment?: { frameType: string; type: string; contentIndex: number; delta: string };
+	increment?: HeldIncrement;
 	encode(): Iterable<string>;
 }
 
@@ -134,8 +149,9 @@ export function streamSnapshotOf(
 
 /**
  * The stream key prefixes a frame written with {@link RpcOutputWriter.write} ends or follows: held increments of
- * those streams are written before it and held snapshots are dropped. A tool's or message's own frames (such as its
- * end) name that tool's or message's stream; a subagent's lifecycle frame names every stream of that subagent.
+ * those streams are written before it while the reader keeps up and dropped otherwise; held snapshots of them are
+ * dropped. A tool's or message's own frames (such as its end) name that tool's or message's stream; a subagent's
+ * lifecycle frame names every stream of that subagent.
  */
 function streamBarrierOf(frame: object): string[] {
 	if (!isRecord(frame)) return [];
@@ -154,7 +170,7 @@ function streamBarrierOf(frame: object): string[] {
 	return barriers;
 }
 
-/** The type a spool-limit report counts a frame's bytes under. */
+/** The type spool-limit and drop reports count a frame's bytes under. */
 function frameTypeOf(frame: object | undefined): string {
 	if (!isRecord(frame) || typeof frame.type !== "string") return "unknown";
 	const event = frame.type === "subagent_event" && isRecord(frame.payload) ? frame.payload.event : undefined;
@@ -171,11 +187,11 @@ interface Spool {
 }
 
 /**
- * Synchronous event producers spill to disk while the RPC reader applies backpressure. Superseding snapshots are
- * never spooled: while the reader lags only the latest per stream is held, and its stream's end drops it. Held
- * streamed increments are spooled only while they fit under the cap and are dropped otherwise; their stream's end
- * frame carries the final message state. Every other frame must be delivered; its undelivered bytes on disk are
- * capped, and exceeding the cap fails the output.
+ * Synchronous event producers spill to disk while the RPC reader applies backpressure. Only must-deliver frames
+ * ({@link write}) are spooled, and only their undelivered bytes count against the spool cap; exceeding it fails the
+ * output. Droppable frames, streamed increments and superseding snapshots, never take spool space: while the reader
+ * lags they are held in memory under their own budget, written directly once the reader keeps up, and dropped if it
+ * still lags when they must go out (their stream's end frame carries the final state) or past the held budget.
  */
 export class RpcOutputWriter {
 	/** Oldest first: the pump reads the head, appends go to the tail. */
@@ -187,16 +203,20 @@ export class RpcOutputWriter {
 	#failure: Error | undefined;
 	#closing = false;
 	/**
-	 * Latest merged increment or snapshot per stream, held back unencoded while output is backlogged. Each stays held
-	 * across frames of other streams until the next frame of its own stream, a frame naming its stream as a barrier,
-	 * the backlog draining (one at a time, while the reader keeps accepting), or close.
+	 * Latest merged increment or snapshot per stream, held back unencoded in memory while output is backlogged; never
+	 * spooled. Each stays held across frames of other streams until the next frame of its own stream, a frame naming its
+	 * stream as a barrier, the backlog draining (one at a time, while the reader keeps accepting), close, or the held
+	 * budget dropping it as the oldest.
 	 */
 	readonly #held = new Map<string, HeldFrame>();
+	/** Merged `delta` length of held increments; snapshots, one per stream and replaced rather than grown, count 0. */
+	#heldBytes = 0;
 	/** Bytes appended to the spool per frame type since the backlog last emptied; reported when the cap trips. */
 	readonly #appendedBytesByType = new Map<string, number>();
-	/** Bytes of held increments dropped at the cap per frame type since the backlog last emptied. */
+	/** Merged `delta` length of held increments dropped per frame type since the backlog last emptied. */
 	readonly #droppedBytesByType = new Map<string, number>();
 	readonly #maxSpoolBytes: number;
+	readonly #maxHeldBytes: number;
 	readonly #segmentBytes: number;
 	readonly #closeStallMs: number;
 	#closeTimer: NodeJS.Timeout | undefined;
@@ -210,6 +230,7 @@ export class RpcOutputWriter {
 		this.#maxSpoolBytes = options.maxSpoolBytes ?? DEFAULT_MAX_SPOOL_BYTES;
 		this.#segmentBytes = options.segmentBytes ?? DEFAULT_SEGMENT_BYTES;
 		this.#closeStallMs = options.closeStallMs ?? DEFAULT_CLOSE_STALL_MS;
+		this.#maxHeldBytes = options.maxHeldBytes ?? DEFAULT_MAX_HELD_BYTES;
 		sink.on("drain", this.#onDrain);
 		sink.on("error", this.#onError);
 		sink.on("close", this.#onClose);
@@ -217,9 +238,11 @@ export class RpcOutputWriter {
 	}
 
 	/**
-	 * Writes a must-deliver frame's lines. Held increments of the streams `frame` names as barriers are written first
-	 * and held snapshots of them are dropped; other held frames stay held. Order is kept within a stream and between a
-	 * stream and its own frames (its end, its subagent's lifecycle); frames of different streams may be reordered.
+	 * Writes a must-deliver frame's lines, spooling them while the reader lags. First, held increments of the streams
+	 * `frame` names as barriers are written directly if the reader keeps up and dropped otherwise, and held snapshots
+	 * of them are dropped, so held frames never take spool space this frame needs; other held frames stay held. Order
+	 * is kept within a stream and between a stream and its own frames (its end, its subagent's lifecycle); frames of
+	 * different streams may be reordered.
 	 */
 	write(frames: Iterable<string>, frame?: object): void {
 		if (this.#failure || this.#closing) return;
@@ -233,11 +256,11 @@ export class RpcOutputWriter {
 
 	/**
 	 * Writes a streamed increment. While output is backlogged, consecutive increments of the same block merge into
-	 * one held frame (concatenated `delta`, latest snapshots), so the spool never stores a full snapshot per token.
-	 * The held frame is written before the next frame of its stream, before a frame naming its stream as a barrier,
-	 * or once the backlog drains; if it does not fit under the spool limit then, it is dropped instead of failing the
-	 * output. Order is kept within a stream and against that stream's own frames; frames of different streams may be
-	 * reordered.
+	 * one frame held in memory (concatenated `delta`, latest snapshots); it never reaches the spool. The held frame
+	 * goes out directly once the backlog drains, or before the next frame of its stream or a frame naming its stream
+	 * as a barrier if the reader keeps up then; otherwise it is dropped, as are the oldest held increments past the
+	 * held budget. Order is kept within a stream and against that stream's own frames; frames of different streams
+	 * may be reordered.
 	 */
 	writeDelta(update: RpcStreamDelta): void {
 		if (this.#failure || this.#closing) return;
@@ -246,22 +269,23 @@ export class RpcOutputWriter {
 			const increment = held?.increment;
 			if (held && increment && increment.type === update.type && increment.contentIndex === update.contentIndex) {
 				increment.delta += update.delta;
+				this.#heldBytes += update.delta.length;
 				// Superseded frames are dropped unencoded; nothing has been emitted from them.
 				held.encode = () => update.encode(increment.delta);
+				this.#trimHeld();
 				return;
 			}
-			if (held) {
-				this.#held.delete(update.key);
-				if (held.increment) this.#emitDroppable(held.encode(), held.increment.frameType);
-			}
+			if (held) this.#release(update.key, held);
 			if (this.#backlogged) {
 				const { frameType, type, contentIndex, delta } = update;
 				this.#held.set(update.key, {
 					increment: { frameType, type, contentIndex, delta },
 					encode: () => update.encode(delta),
 				});
+				this.#heldBytes += delta.length;
+				this.#trimHeld();
 			} else {
-				this.#emitDroppable(update.encode(update.delta), update.frameType);
+				this.#writeDirect(update.encode(update.delta));
 			}
 		} catch (error) {
 			this.#fail(error);
@@ -329,43 +353,51 @@ export class RpcOutputWriter {
 	}
 
 	/**
-	 * Writes a droppable frame (a held increment) whole: directly while the reader keeps up, so the sink buffers the
-	 * rest of this one frame; otherwise to the spool only if all of it fits under the limit. A frame that does not fit
-	 * is dropped, never partly spooled, and never fails the output.
+	 * Stops holding a frame. A held increment is written whole and directly while the reader keeps up, so the sink
+	 * buffers the rest of this one frame; otherwise it is dropped. Never spools, never fails the output for the spool
+	 * cap. A snapshot is only removed; the caller writes it if it should go out.
 	 */
-	#emitDroppable(frames: Iterable<string>, type: string): void {
-		if (!this.#backlogged) {
-			this.#writeDirect(frames);
-			return;
-		}
-		const lines = Array.from(frames);
-		let bytes = 0;
-		for (const line of lines) bytes += Buffer.byteLength(line);
-		if (bytes > this.#maxSpoolBytes - this.#unread) {
-			this.#droppedBytesByType.set(type, (this.#droppedBytesByType.get(type) ?? 0) + bytes);
-			logger.warn("RPC output dropped a held stream frame at the spool limit", {
-				type,
-				bytes,
-				unreadBytes: this.#unread,
-				maxSpoolBytes: this.#maxSpoolBytes,
-			});
-			return;
-		}
-		for (const line of lines) {
-			if (this.#failure) return;
-			this.#append(line, type);
+	#release(key: string, held: HeldFrame): void {
+		this.#held.delete(key);
+		const increment = held.increment;
+		if (!increment) return;
+		this.#heldBytes -= increment.delta.length;
+		if (this.#backlogged) this.#countDropped(increment, "reader still lagging");
+		else this.#writeDirect(held.encode());
+	}
+
+	/** Drops the oldest held increments until held text fits the held budget. */
+	#trimHeld(): void {
+		for (const [key, held] of this.#held) {
+			if (this.#heldBytes <= this.#maxHeldBytes) return;
+			const increment = held.increment;
+			if (!increment) continue;
+			this.#held.delete(key);
+			this.#heldBytes -= increment.delta.length;
+			this.#countDropped(increment, "held budget exceeded");
 		}
 	}
 
+	#countDropped(increment: HeldIncrement, reason: string): void {
+		const { frameType: type, delta } = increment;
+		this.#droppedBytesByType.set(type, (this.#droppedBytesByType.get(type) ?? 0) + delta.length);
+		logger.warn("RPC output dropped a held stream frame", {
+			type,
+			reason,
+			bytes: delta.length,
+			heldBytes: this.#heldBytes,
+			maxHeldBytes: this.#maxHeldBytes,
+		});
+	}
+
 	/**
-	 * Writes held increments and drops held snapshots in insertion order: every one, or those `barriers` name. An
-	 * increment that does not fit under the spool limit is dropped instead.
+	 * Releases held increments and drops held snapshots in insertion order: every one, or those `barriers` name. An
+	 * increment goes out directly only while the reader keeps up; otherwise it is dropped.
 	 */
 	#releaseHeld(barriers?: readonly string[]): void {
 		for (const [key, held] of this.#held) {
 			if (barriers && !barriers.some(barrier => key === barrier || key.startsWith(`${barrier}:`))) continue;
-			this.#held.delete(key);
-			if (held.increment) this.#emitDroppable(held.encode(), held.increment.frameType);
+			this.#release(key, held);
 		}
 	}
 
@@ -376,9 +408,8 @@ export class RpcOutputWriter {
 	#releaseHeldWhileAccepting(): void {
 		for (const [key, held] of this.#held) {
 			if (this.#backlogged || this.#failure) return;
-			this.#held.delete(key);
-			if (held.increment) this.#emitDroppable(held.encode(), held.increment.frameType);
-			else this.#writeDirect(held.encode());
+			this.#release(key, held);
+			if (!held.increment) this.#writeDirect(held.encode());
 		}
 	}
 
@@ -469,6 +500,7 @@ export class RpcOutputWriter {
 			this.#pumping = false;
 			// The backlog drained: held frames must not wait for the next frame of their stream.
 			if (!this.#backlogged && !this.#failure) {
+				this.#droppedBytesByType.clear();
 				try {
 					this.#releaseHeldWhileAccepting();
 				} catch (error) {
@@ -484,10 +516,7 @@ export class RpcOutputWriter {
 		if (index < 0) return;
 		this.#spools.splice(index, 1);
 		this.#unread -= spool.written - spool.read;
-		if (!this.#spools.length) {
-			this.#appendedBytesByType.clear();
-			this.#droppedBytesByType.clear();
-		}
+		if (!this.#spools.length) this.#appendedBytesByType.clear();
 		try {
 			fs.closeSync(spool.fd);
 		} finally {
@@ -522,6 +551,7 @@ export class RpcOutputWriter {
 		this.#closeTimer = undefined;
 		this.#failure = toError(error);
 		this.#held.clear();
+		this.#heldBytes = 0;
 		try {
 			this.#removeSpools();
 		} catch (cleanupError) {
