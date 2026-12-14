@@ -98,4 +98,22 @@ describe("composed startup catalog", () => {
 			expect(stamp().created_at).not.toBe(1);
 		}
 	});
+
+	test("Given only a discovery row saved under a previous rule set, When the registry starts, Then the discovered model is listed", () => {
+		// Given: a rules change re-keys this build's cache, so only the previous
+		// build's row exists, and no composed snapshot has been stored yet.
+		cacheRow("previous", Date.now());
+		{
+			using conn = db();
+			conn.run(
+				"UPDATE model_cache SET materialization_policy = replace(materialization_policy, ':rules-', ':rules-previous')",
+			);
+		}
+
+		// When
+		const models = open().getAll("all");
+
+		// Then
+		expect(models.find(model => model.id === "snapshot-probe")?.name).toBe("previous");
+	});
 });

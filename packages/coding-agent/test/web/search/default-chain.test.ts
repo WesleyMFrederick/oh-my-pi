@@ -82,7 +82,7 @@ describe("default web chain", () => {
 	it.each([
 		["anthropic", "claude-sonnet-4-5", "claude-haiku-4-5"],
 		["openai", "gpt-6.1-sol", "gpt-6-luna"],
-		["openai-codex", "gpt-6.1-sol", "gpt-6-luna"],
+		["openai-codex", "gpt-6.2-sol", "gpt-6-luna"],
 	])("keeps hosted search and its fallback on the session's %s provider", async (host, sessionId, searchId) => {
 		await run({ query: "anything" }, { sessionModel: sessionModel(host, sessionId) });
 		// The cheaper same-provider swap runs first; its failure falls back to the session model as-is.

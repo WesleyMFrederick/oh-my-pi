@@ -308,6 +308,11 @@ export interface CompiledModelLimits {
 export interface CompiledExcludeModels {
 	provider: string;
 	match: CompiledMatchList;
+	/**
+	 * `retired=#true`: the ids are retired, so live discovery and saved caches
+	 * drop them too, not only the generated bundle and rule-aware discovery filters.
+	 */
+	retired?: boolean;
 }
 
 /** Exact upstream discovery modes excluded from one provider's coding-model roster. */

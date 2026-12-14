@@ -1,3 +1,4 @@
+import { isRetiredByExcludeRule } from "./compat/behavior";
 import { classifyModel } from "./compat/taxonomy";
 import { modelMatchesHost } from "./hosts";
 import { getCatalogProvider, getCatalogProviders, openModelCatalog } from "./model-catalog-format";
@@ -64,6 +65,18 @@ export function isGeneratedProvider(provider: string): provider is GeneratedProv
 export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvider, modelId: string): Model<TApi> {
 	const providerModels = getProviderModels(provider);
 	return providerModels?.get(modelId) as Model<TApi>;
+}
+
+/**
+ * Whether `provider/modelId` names an `exclude-models retired=#true` id this
+ * build no longer bundles: a retired model that live discovery (direct or
+ * through a gateway) and saved caches must never serve again.
+ * Contract: plain `exclude-models` ids are not retired here (they shape the
+ * bundle and rule-aware discovery filters only), and neither are retired ids
+ * the bundle still carries.
+ */
+export function isRetiredModel(provider: string, modelId: string): boolean {
+	return isRetiredByExcludeRule(provider, modelId) && getProviderModels(provider)?.get(modelId) === undefined;
 }
 
 /** Resolve a `<provider>/<model-id>` spec (e.g. a CLI `--model` value) to a bundled model; throws when malformed or unknown. */

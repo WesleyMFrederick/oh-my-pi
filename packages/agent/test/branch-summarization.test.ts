@@ -152,7 +152,7 @@ describe("branch summarization", () => {
 	// Contract: the summarizer receives the branch as plain text, so a Codex turn's native
 	// reasoning, charged at its reported tokens when the same model replays it, never takes
 	// up the selection budget.
-	const codex = getBundledModel("openai-codex", "gpt-6.1-sol");
+	const codex = getBundledModel("openai-codex", "gpt-6.2-sol");
 	const reasoningItem = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "e".repeat(16_000) };
 	const conclusion = "BRANCH_CONCLUSION_5000: keep the retry loop.";
 	// Signed, and payload-only as `/shake thinking` leaves it.

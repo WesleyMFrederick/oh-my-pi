@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Removed `openai-codex/gpt-6.1-sol` (and its `-wm` worker route) from the bundled catalog, from live Codex discovery, and from auth-gateway (`transport: pi-native`) rosters that still list it; it no longer shows in any model list. Model caches saved by earlier versions no longer bring it back, offline or when a model-list refresh fails.
+
 ### Fixed
 
 - Fixed `antigravity-cli` offering Claude Opus 5.5, Claude Sonnet 5.5 and GPT-OSS 120B, which draw on a shared Antigravity quota that returns `RESOURCE_EXHAUSTED` (429) and drops turns; the provider now lists Gemini models only, and a regeneration no longer restores the removed rows from the previous snapshot.
 - Fixed a cold model cache blocking the process for 1 s or more while every provider catalog was persisted, which delayed signal handlers and browser cleanup on exit.
+- Fixed an upgrade (a new version or changed model rules) dropping discovered models (such as Codex models missing from the bundled catalog) on an offline start or a failed model-list refresh; the model list saved by the previous version now stands in until the next successful refresh.
 ## [19.4.10] - 2026-12-09
 
 ### Added

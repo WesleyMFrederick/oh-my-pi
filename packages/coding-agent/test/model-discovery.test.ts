@@ -552,7 +552,7 @@ describe("ModelRegistry runtime discovery", () => {
 		const relay = "https://codex-proxy.example/backend-api/";
 		writeRawModelsJson({ "openai-codex": { baseUrl: relay, apiKey: "sk-gateway" } });
 		await setOAuth("openai-codex", "chatgpt-oauth-token");
-		const fetch = routes({ [`${relay}codex/models*`]: codexRoster("gpt-6.1-sol") });
+		const fetch = routes({ [`${relay}codex/models*`]: codexRoster("gpt-6.2-sol") });
 		const registry = newRegistry(fetch);
 
 		await registry.refreshProvider("openai-codex", "online");
@@ -560,7 +560,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(requests(fetch)).toEqual([
 			[`${relay}codex/models?client_version=${CODEX_CLIENT_VERSION}`, "Bearer sk-gateway"],
 		]);
-		expect(registry.find("openai-codex", "gpt-6.1-sol")?.baseUrl).toBe(relay);
+		expect(registry.find("openai-codex", "gpt-6.2-sol")?.baseUrl).toBe(relay);
 	});
 
 	test("Codex discovery keeps stored ChatGPT OAuth on chatgpt.com when a relay baseUrl is configured", async () => {
@@ -633,8 +633,8 @@ describe("ModelRegistry runtime discovery", () => {
 		const roster = (serviceTiers: string[]) => ({
 			models: [
 				{
-					slug: "gpt-6.1-sol",
-					display_name: "gpt-6.1-sol",
+					slug: "gpt-6.2-sol",
+					display_name: "gpt-6.2-sol",
 					context_window: 272_000,
 					supported_in_api: true,
 					input_modalities: ["text"],
@@ -649,7 +649,7 @@ describe("ModelRegistry runtime discovery", () => {
 				),
 		});
 		const registry = newRegistry(fetch);
-		const accountAccess = () => registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess;
+		const accountAccess = () => registry.find("openai-codex", "gpt-6.2-sol")?.accountAccess;
 		await registry.refreshProvider("openai-codex", "online");
 		expect(accountAccess()).toEqual({ "acct-stored": { serviceTiers: ["priority"] } });
 

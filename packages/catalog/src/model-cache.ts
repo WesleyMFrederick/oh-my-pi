@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
+import { isRetiredModel } from "./models";
 import type { Api, Model } from "./types";
 
 // Rows persist fully materialized Models so compatible warm-cache reads do not
@@ -51,7 +52,12 @@ const HEADER_RESTORE_VERSION = 1;
 const MODEL_MATERIALIZATION_VERSION = 2;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
-const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;
+const COMPACT_POLICY_SUFFIX = ":compat-ref-1";
+const compactModelPolicy = `${plainModelPolicy}${COMPACT_POLICY_SUFFIX}`;
+
+function isCurrentPolicy(policy: string): boolean {
+	return policy === compactModelPolicy || policy === plainModelPolicy;
+}
 
 interface CacheRowMeta {
 	provider_id: string;
@@ -133,9 +139,22 @@ const CACHE_ROW_COLUMNS = `m.provider_id, m.version, m.materialization_policy, m
 // Pick a rowid entirely within the (provider_id, materialization_policy) index.
 // Probe plain only on a compact miss, even when the preferred row has an unreadable
 // version. Check that version on the winner, in the same snapshot as its payload.
+// With no row for this build, fall back to the newest row another build of the
+// same schema and builder wrote (a rules or app-version change re-keys the cache):
+// an offline launch or failed refresh keeps the last discovered roster instead of
+// dropping to the bundled catalog. Such a row is never fresh (see parseCacheRow),
+// so the next online refresh replaces it with this build's row. Newest by the
+// time rowState reports: the freshness side row's while it still matches the
+// payload (an unchanged-roster refresh advances only that row), else the payload's.
 const PREFERRED_CACHE_ROW = `FROM wanted JOIN model_cache m ON m.rowid = COALESCE(
 	(SELECT rowid FROM model_cache WHERE provider_id = wanted.id AND materialization_policy = ?),
-	(SELECT rowid FROM model_cache WHERE provider_id = wanted.id AND materialization_policy = ?))`;
+	(SELECT rowid FROM model_cache WHERE provider_id = wanted.id AND materialization_policy = ?),
+	(SELECT c.rowid FROM model_cache c LEFT JOIN model_cache_freshness cf
+		ON cf.provider_id = c.provider_id AND cf.materialization_policy = c.materialization_policy
+		WHERE c.provider_id = wanted.id AND c.version = ${CACHE_SCHEMA_VERSION}
+		AND c.materialization_policy LIKE '%:builder-${MODEL_MATERIALIZATION_VERSION}:rules-%'
+		ORDER BY CASE WHEN cf.payload_updated_at = c.updated_at THEN cf.updated_at ELSE c.updated_at END DESC
+		LIMIT 1))`;
 const CACHE_ROW_FROM = `${PREFERRED_CACHE_ROW} LEFT JOIN model_cache_freshness f
 	ON f.provider_id = m.provider_id AND f.materialization_policy = m.materialization_policy`;
 const SELECT_CACHE_ROWS = `SELECT ${CACHE_ROW_COLUMNS},
@@ -267,6 +286,12 @@ export interface CacheEntry<TApi extends Api = Api> {
 	 * match — the cache already incorporates the same static state.
 	 */
 	staticFingerprint: string;
+	/**
+	 * Set when no row of this build's policy existed and the read fell back to
+	 * another build's roster. Such an entry is never fresh: it stands in only
+	 * until this build refreshes the provider.
+	 */
+	foreignPolicy?: true;
 }
 
 let sharedDb: Database | null = null;
@@ -332,7 +357,7 @@ function withFreshness<TApi extends Api>(
 ): CacheEntry<TApi> | null {
 	if (entry === null) return null;
 	const ageMs = now() - entry.updatedAt;
-	const fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs;
+	const fresh = !entry.foreignPolicy && Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs;
 	return fresh === entry.fresh ? entry : { ...entry, fresh };
 }
 
@@ -597,7 +622,8 @@ export function staticCatalogSources(
 				const state = rowState(row);
 				updatedAt.set(id, state.updatedAt);
 				const age = now - state.updatedAt;
-				const member = `${payloadIdentity(row)}:${state.authoritative}:${age >= 0 && age <= ttlMs}`;
+				const fresh = isCurrentPolicy(row.materialization_policy) && age >= 0 && age <= ttlMs;
+				const member = `${payloadIdentity(row)}:${state.authoritative}:${fresh}`;
 				members.set(id, member);
 				identities.push([id, member]);
 			}
@@ -952,7 +978,7 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 			const model = parsed[i];
 			const ref = model?.compat;
 			if (typeof ref === "number") {
-				if (policy !== compactModelPolicy || !Number.isInteger(ref) || ref < 0 || ref >= i) return null;
+				if (!policy.endsWith(COMPACT_POLICY_SUFFIX) || !Number.isInteger(ref) || ref < 0 || ref >= i) return null;
 				const compat = parsed[ref].compat;
 				if (compat === undefined) return null;
 				copies ??= [];
@@ -966,7 +992,12 @@ function parseMaterializedModels<TApi extends Api>(serialized: string, policy: s
 			const restoring: { supportsComputerUseConfig?: boolean | null } = model;
 			if (restoring.supportsComputerUseConfig === null) restoring.supportsComputerUseConfig = undefined;
 		}
-		return parsed as Model<TApi>[];
+		// Compat refs index earlier rows, so drop only after every ref resolved. A
+		// cache saved before a model was retired must not bring it back; copy the
+		// array only when a row is actually dropped.
+		const models = parsed as Model<TApi>[];
+		const retired = (model: Model<TApi>) => isRetiredModel(model.provider, model.id);
+		return models.some(retired) ? models.filter(model => !retired(model)) : models;
 	} catch {
 		return null;
 	}
@@ -979,7 +1010,7 @@ function payloadHash(models: string): string {
 /** Include the encoding in the key: a numeric compat reference is invalid in a plain snapshot. */
 function payloadKey(serialized: string, hash: string, policy: string): string {
 	const digest = hash || payloadHash(serialized);
-	return policy === compactModelPolicy ? digest : `plain:${digest}`;
+	return policy.endsWith(COMPACT_POLICY_SUFFIX) ? digest : `plain:${digest}`;
 }
 
 function parsePayload<TApi extends Api>(serialized: string, hash: string, policy: string): Model<TApi>[] | null {
@@ -1220,20 +1251,24 @@ function parseCacheRow<TApi extends Api>(
 			: headerOmittedModelIds && unrestorableHeaderModelIds
 				? parsePayload<TApi>(row.models, row.models_hash, row.materialization_policy)
 				: null;
+	const foreignPolicy = !isCurrentPolicy(row.materialization_policy);
 	if (models === null || headerOmittedModelIds === null || unrestorableHeaderModelIds === null) {
 		// Fail closed on corrupt header provenance: treating malformed
 		// markers as empty could return a model with required credentials
 		// silently absent. Current-schema rows never persist headers, so the
-		// rejected payload needs no secure scrub.
-		db.run("DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?", [
-			providerId,
-			row.materialization_policy,
-		]);
+		// rejected payload needs no secure scrub. Another build's row stays:
+		// that build may still read it.
+		if (!foreignPolicy) {
+			db.run("DELETE FROM model_cache WHERE provider_id = ? AND materialization_policy = ?", [
+				providerId,
+				row.materialization_policy,
+			]);
+		}
 		return null;
 	}
 	const { updatedAt, authoritative } = rowState(row);
 	const ageMs = now() - updatedAt;
-	const fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs;
+	const fresh = !foreignPolicy && Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs;
 	return {
 		models,
 		fresh,
@@ -1245,6 +1280,7 @@ function parseCacheRow<TApi extends Api>(
 		unrestorableHeaderModelIds,
 		legacyHeaderRestoreMarkers: row.header_restore_version < HEADER_RESTORE_VERSION,
 		staticFingerprint: row.static_fingerprint ?? "",
+		...(foreignPolicy ? { foreignPolicy } : {}),
 	};
 }
 

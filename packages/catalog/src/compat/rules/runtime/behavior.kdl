@@ -192,6 +192,9 @@ behavior {
 	// Modular Cloud retired these ids, and requests for them return 404. Without
 	// this rule the previous snapshot keeps them in the bundle.
 	exclude-models provider="modular" exact="deepseek/deepseek-v4.1-flash" exact="minimax/minimax-m3"
+	// The fork owner retired GPT-6.1 Sol from every model list (2026-12-13).
+	// Codex still advertises it; `retired=#true` drops it from live rosters and saved caches too.
+	exclude-models provider="openai-codex" retired=#true exact="gpt-6.1-sol" exact="gpt-6.1-sol-wm"
 	// GitHub deprecated these across Copilot (github.blog changelog, 2026-10-02,
 	// 2026-10-19 and 2026-11-16). Claude Opus 4.8 stays: annual-plan individual
 	// subscribers keep it.

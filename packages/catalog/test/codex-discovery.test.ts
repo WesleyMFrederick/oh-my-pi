@@ -8,6 +8,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache, writeModelCacheAsync } from "@oh-my-pi/pi-catalog/model-cache";
 import { createModelManager, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { type Model, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
@@ -124,14 +125,14 @@ describe("Codex model discovery", () => {
 	it("gates Ultrafast on the discovered service_tiers list", async () => {
 		const tier = (id: string) => ({ id, name: id, description: "" });
 		const byId = await discover([
-			{ slug: "gpt-6.1-sol", service_tiers: [tier("priority"), tier("ultrafast")] },
+			{ slug: "gpt-6.2-sol", service_tiers: [tier("priority"), tier("ultrafast")] },
 			{ slug: "gpt-6-sol", service_tiers: [tier("priority")] },
 			{ slug: "gpt-5.5" },
 		]);
 		const ultrafast = Object.fromEntries(
 			[...byId.values()].map(spec => [spec.id, shouldSendServiceTier("ultrafast", buildModel(spec))]),
 		);
-		expect(ultrafast).toEqual({ "gpt-6.1-sol": true, "gpt-6-sol": false, "gpt-5.5": false });
+		expect(ultrafast).toEqual({ "gpt-6.2-sol": true, "gpt-6-sol": false, "gpt-5.5": false });
 	});
 
 	it("floors GPT-5.6 luna/sol/terra at the 1M window when omitted or stale (#5705) and honors larger reports", async () => {
@@ -179,7 +180,7 @@ describe("Codex model discovery", () => {
 		// GPT-6 plain rows are bundled, so their `-wm` listing alone also yields the plain route.
 		const slugs = [
 			...["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"].map(plain => `${plain}-wm`),
-			...["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"].flatMap(plain => [plain, `${plain}-wm`]),
+			...["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"].flatMap(plain => [plain, `${plain}-wm`]),
 		];
 		const byId = await discover(slugs.map(slug => ({ slug, context_window: 272_000 })));
 		const routes = new Set(slugs.flatMap(slug => [slug, slug.replace(/-wm$/, "")]));
@@ -189,7 +190,6 @@ describe("Codex model discovery", () => {
 			"gpt-6-astra": [card(10, 50, 1), { ...fastFlex, ultrafast: 8 }],
 			"gpt-6.2-astra": [card(8, 40, 0.4), { flex: 0.5, priority: 2, ultrafast: 6 }],
 			"gpt-6.2-sol": [card(2, 10, 0.1), { flex: 0.5, priority: 2, ultrafast: 6 }],
-			"gpt-6.1-sol": [card(2, 10, 0.1), { ...fastFlex, ultrafast: 8 }],
 			"gpt-6.1-terra": [card(1, 5, 0.05), fastFlex],
 			"gpt-6-sol": [card(2, 10, 0.2), fastFlex],
 			"gpt-6-luna": [card(0.1, 0.5, 0.01), fastFlex],
@@ -206,17 +206,25 @@ describe("Codex model discovery", () => {
 		expect(buildModel(byId.get("gpt-6-astra-wm")!)).toMatchObject({ contextWindow: 272_000, maxTokens: 128_000 });
 	});
 
-	it("defaults Codex GPT-6.1 Sol to the 500K window while Astra stays at 272K (#15421)", async () => {
-		// Discovery may still report the pre-2026-10-11 272K default.
-		const byId = await discover(
-			["gpt-6.1-sol", "gpt-6.1-sol-wm", "gpt-6-astra"].map(slug => ({
-				slug,
-				context_window: 272_000,
-				max_context_window: 872_000,
-			})),
-		);
-		const windows = Object.fromEntries([...byId.values()].map(spec => [spec.id, buildModel(spec).contextWindow]));
-		expect(windows).toMatchObject({ "gpt-6.1-sol": 500_000, "gpt-6.1-sol-wm": 500_000, "gpt-6-astra": 272_000 });
+	it("Given Codex lists retired GPT-6.1 Sol, When discovery runs, Then only the live models are registered", async () => {
+		// Given: the backend still advertises Sol 6.1 under its plain and worker slugs.
+		const slugs = ["gpt-6.1-sol", "gpt-6.1-sol-wm", "gpt-6.3-astra"];
+		// When
+		const result = await resolveCodex(stubFetch(() => Response.json({ models: slugs.map(slug => ({ slug })) })));
+		// Then: neither slug is registered, and the `-wm` row does not re-create the plain route.
+		const ids = result.models.map(model => model.id);
+		expect(ids).toContain("gpt-6.3-astra");
+		expect(ids).not.toContain("gpt-6.1-sol");
+		expect(ids).not.toContain("gpt-6.1-sol-wm");
+	});
+
+	it("Given the bundled catalog, When listing Codex models, Then retired GPT-6.1 Sol is absent", () => {
+		// When
+		const ids = getBundledModels("openai-codex").map(model => model.id);
+		// Then
+		expect(ids).not.toContain("gpt-6.1-sol");
+		expect(ids).not.toContain("gpt-6.1-sol-wm");
+		expect(ids).toEqual(expect.arrayContaining(["gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol"]));
 	});
 
 	it("registers a plain route when the backend advertises only a bundled model's worker `-wm` slug", async () => {
@@ -255,17 +263,17 @@ describe("Codex model discovery", () => {
 			stubFetch(() =>
 				Response.json({
 					models: [
-						{ slug: "gpt-6.1-sol", display_name: "GPT-6.1-Sol" },
+						{ slug: "gpt-6.1-terra", display_name: "GPT-6.1-Terra" },
 						// Not in the Codex static catalog; OpenAI ships the same id (#20167).
 						{ slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol" },
 						{ slug: "gpt-6.2-nova", display_name: "GPT-6.2-Nova" },
 					],
 				}),
 			),
-			{ staticModels: [codexSpec("gpt-6.1-sol", { name: "GPT-6.1 Sol" })] },
+			{ staticModels: [codexSpec("gpt-6.1-terra", { name: "GPT-6.1 Terra" })] },
 		);
 		expect(Object.fromEntries(result.models.map(model => [model.id, model.name]))).toMatchObject({
-			"gpt-6.1-sol": "GPT-6.1 Sol",
+			"gpt-6.1-terra": "GPT-6.1 Terra",
 			"gpt-6.2-sol": "GPT-6.2 Sol",
 			// Without a bundled row anywhere there is no other name to keep consistent with.
 			"gpt-6.2-nova": "GPT-6.2-Nova",

@@ -2407,7 +2407,12 @@ export class ModelRegistry {
 		return groupModelCandidates(rows, "provider");
 	}
 
-	/** Applies custom overlays and every override projection to a `#baseModels` stage. */
+	/**
+	 * Applies custom overlays and every override projection to a `#baseModels` stage.
+	 * Contract: explicit models.yml and extension entries are deliberate user choices;
+	 * they merge here, after discovery and cache reads, and the catalog's retirement
+	 * rule (`isRetiredModel`) does not filter them.
+	 */
 	#projectBaseModels(baseModels: Model<Api>[], providerFilter?: ReadonlySet<string>): Model<Api>[] {
 		const withConfigModels = this.#mergeCustomModels(
 			baseModels,

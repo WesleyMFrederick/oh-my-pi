@@ -7,7 +7,7 @@
  */
 import { globMatch } from "./cascade";
 import rules from "./rules.json";
-import type { CompiledMatchList } from "./types";
+import type { CompiledExcludeModels, CompiledMatchList } from "./types";
 
 const behavior = rules.behavior;
 
@@ -140,10 +140,36 @@ export function modelLimitsFor(provider: string, model: string): { context?: num
 	return undefined;
 }
 
+/** Exclude rules grouped once by provider, so providers without rules skip every scan. */
+const excludeModelRules = Map.groupBy(behavior.excludeModels, rule => rule.provider);
+/** The `retired=#true` exclude rules, grouped the same way. */
+const retiredModelRules = Map.groupBy(
+	behavior.excludeModels.filter(rule => rule.retired === true),
+	rule => rule.provider,
+);
+
+function matchesProviderRule(
+	rulesByProvider: Map<string, CompiledExcludeModels[]>,
+	provider: string,
+	model: string,
+): boolean {
+	const providerRules = rulesByProvider.get(provider);
+	if (providerRules === undefined) return false;
+	const lower = model.toLowerCase();
+	return providerRules.some(rule => matchesList(rule.match, lower, lower));
+}
+
 /** Whether a provider roster entry is a declared non-chat/unsupported SKU. */
 export function isExcludedModel(provider: string, model: string): boolean {
-	const lower = model.toLowerCase();
-	return behavior.excludeModels.some(rule => rule.provider === provider && matchesList(rule.match, lower, lower));
+	return matchesProviderRule(excludeModelRules, provider, model);
+}
+
+/**
+ * Whether an `exclude-models retired=#true` rule names this id. Plain exclude
+ * rules shape the generated bundle and rule-aware discovery filters only.
+ */
+export function isRetiredByExcludeRule(provider: string, model: string): boolean {
+	return matchesProviderRule(retiredModelRules, provider, model);
 }
 
 /** Whether an exact upstream discovery mode is excluded from a provider's coding-model roster. */

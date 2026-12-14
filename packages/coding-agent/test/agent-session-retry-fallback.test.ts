@@ -3687,7 +3687,7 @@ describe("AgentSession retry fallback", () => {
 	it("does not overwrite completed special-provider discovery status during lazy composition", () =>
 		withScratchAuth(async (dir, auth) => {
 			const cacheDbPath = path.join(dir.path(), "models.db");
-			const baseCodex = bundled("openai-codex/gpt-6.1-sol");
+			const baseCodex = bundled("openai-codex/gpt-6.2-sol");
 			writeModelCache(resolveModelCacheProviderId("openai-codex"), Date.now(), [baseCodex], true, "", cacheDbPath);
 			auth.keys.setRuntime("openai-codex", "codex-startup-token");
 			// No find("openai-codex", ...) before the refresh, so the startup cache stays lazy.
@@ -3728,7 +3728,7 @@ describe("AgentSession retry fallback", () => {
 
 	it("defers unknown-model warnings for a cached special provider during refresh and warns at construction for an empty cache", () =>
 		withScratchAuth(async (dir, auth) => {
-			const baseCodex = bundled("openai-codex/gpt-6.1-sol");
+			const baseCodex = bundled("openai-codex/gpt-6.2-sol");
 			const discovered = { ...baseCodex, id: "codex-cached-later-model" };
 			const cacheDbPath = path.join(dir.path(), "models.db");
 			const writeCodexCache = (models: Model<Api>[]) =>

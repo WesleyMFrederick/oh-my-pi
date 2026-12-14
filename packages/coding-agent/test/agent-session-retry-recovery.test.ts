@@ -459,7 +459,7 @@ describe("AgentSession retry recovery", () => {
 	const sonnetToGpt = { primary: sonnet(), fallback: getBundledModel("openai", "gpt-5.5")! };
 	const codex = {
 		primary: getBundledModel("openai-codex", "gpt-6-astra")!,
-		fallback: getBundledModel("openai-codex", "gpt-6.1-sol")!,
+		fallback: getBundledModel("openai-codex", "gpt-6.2-sol")!,
 	};
 	const thinking: MockResponse["content"] = [{ type: "thinking", thinking: "partial plan for the edit" }];
 	const drop: MockResponse = { content: thinking, stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };

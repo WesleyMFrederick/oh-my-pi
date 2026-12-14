@@ -57,7 +57,7 @@ describe("image pricing by the reading model", () => {
 	});
 
 	test("the remote-compaction probe charges an image what the local count charges", () => {
-		const tokenizer = new Tokenizer(reader("openai-codex", "gpt-6.1-sol"));
+		const tokenizer = new Tokenizer(reader("openai-codex", "gpt-6.2-sol"));
 		const charges = (width: number, height: number) => {
 			const data = pngWithSize(width, height);
 			const local = tokenizer.countMessage(

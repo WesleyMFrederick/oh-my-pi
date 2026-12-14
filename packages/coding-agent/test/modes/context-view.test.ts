@@ -379,7 +379,7 @@ describe("context snapshot assistant reasoning", () => {
 		{ name: "payload-only reasoning", explicitThinking: false },
 		{ name: "payload with an explicit thinking block", explicitThinking: true },
 	])("counts one reasoning budget without exposing its payload: $name", ({ explicitThinking }) => {
-		const reader = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.1-sol")!;
+		const reader = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.2-sol")!;
 		const message = payloadReply(reader, explicitThinking);
 		const session = sessionWith({ model: reader, prompt: [], messages: [message] });
 		const before = structuredClone(session.messages);
@@ -395,7 +395,7 @@ describe("context snapshot assistant reasoning", () => {
 	});
 
 	it("keeps the tokenizer's thinking budget at message scope without assigning it to individual blocks", () => {
-		const reader = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.1-sol")!;
+		const reader = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.2-sol")!;
 		const summary = "A visible summary of the second reasoning item.";
 		const message: AssistantMessage = {
 			...reply([

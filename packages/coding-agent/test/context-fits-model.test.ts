@@ -12,7 +12,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
-const active = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.1-sol");
+const active = getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6.2-sol");
 // Same encoding, another model: it gets the turns re-encoded without their reasoning.
 const candidate: Model<"openai-codex-responses"> = {
 	...getBundledModel<"openai-codex-responses">("openai-codex", "gpt-6-sol"),

@@ -246,9 +246,9 @@ function parseExcludeModels(node: KdlNodeView): CompiledExcludeModels {
 	if (node.children || node.args.length > 0) malformed(node);
 	if (node.props.filter(prop => prop.name === "provider").length !== 1) malformed(node);
 	const provider = requiredProp(node, "provider");
-	const match = matchListFromProps(node, ["provider"]);
+	const match = matchListFromProps(node, ["provider", "retired"]);
 	if (!provider || !hasMatchers(match)) malformed(node);
-	return { provider, match };
+	return propBool(node, "retired") ? { provider, match, retired: true } : { provider, match };
 }
 
 function parseExcludeDiscoveryModes(node: KdlNodeView): CompiledExcludeDiscoveryModes {

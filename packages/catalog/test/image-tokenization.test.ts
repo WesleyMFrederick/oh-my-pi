@@ -312,7 +312,7 @@ it.each([
 	["cursor", "gemini-3.7-flash", undefined],
 	["cursor", "composer-2.5", undefined],
 	["anthropic", "claude-opus-5-5", undefined],
-	["openai-codex", "gpt-6.1-sol", undefined],
+	["openai-codex", "gpt-6.2-sol", undefined],
 ] as const)("reports the edge limit on %s/%s", (provider, id, limit) => {
 	expect(resolveImageMaxEdge(getBundledModel(provider, id))).toBe(limit);
 	if (provider === "cursor" && id !== "default") {
