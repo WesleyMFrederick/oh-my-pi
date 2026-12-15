@@ -21,11 +21,14 @@ export interface RpcOutputWriterOptions {
 
 /**
  * One streamed increment of a content block. Increments of the same block concatenate, so while the reader lags
- * consecutive ones collapse into a single frame instead of queueing a full message snapshot per token.
+ * consecutive ones collapse into a single frame instead of queueing a full message snapshot per token. Increments
+ * are never dropped: clients append them to rebuild the message.
  */
 export interface RpcStreamDelta {
 	/** The message stream the increment belongs to; increments of different streams never merge. */
 	key: string;
+	/** The frame type the spool-limit report counts the increment's spooled bytes under. */
+	frameType: string;
 	type: string;
 	contentIndex: number;
 	delta: string;
@@ -33,7 +36,21 @@ export interface RpcStreamDelta {
 	encode(delta: string): Iterable<string>;
 }
 
+/**
+ * A frame that fully supersedes the previous one of the same key, such as a tool's progress update. Snapshots are
+ * droppable: one written while output is backlogged is dropped, never held or spooled.
+ */
+export interface RpcStreamSnapshot {
+	/** The stream the snapshot belongs to. */
+	key: string;
+	/** The frame type the spool-limit report counts a dropped snapshot under. */
+	frameType: string;
+	/** Encodes this snapshot's frame; never called for a dropped snapshot. */
+	encode(): Iterable<string>;
+}
+
 interface HeldDelta {
+	frameType: string;
 	type: string;
 	contentIndex: number;
 	delta: string;
@@ -61,6 +78,7 @@ export function streamDeltaOf(frame: object, encode: (frame: object) => Iterable
 		if (!increment || !isRecord(event)) return undefined;
 		return {
 			key: `message:${frame.messageId}`,
+			frameType: frameTypeOf(frame),
 			...increment,
 			encode: delta =>
 				encode(delta === increment.delta ? frame : { ...frame, assistantMessageEvent: { ...event, delta } }),
@@ -75,6 +93,7 @@ export function streamDeltaOf(frame: object, encode: (frame: object) => Iterable
 		if (!increment || !isRecord(event)) return undefined;
 		return {
 			key: `subagent:${payload.id}`,
+			frameType: frameTypeOf(frame),
 			...increment,
 			encode: delta =>
 				encode(
@@ -90,6 +109,46 @@ export function streamDeltaOf(frame: object, encode: (frame: object) => Iterable
 	return undefined;
 }
 
+/**
+ * The superseding snapshot a session `tool_execution_update`, forwarded subagent `tool_execution_update`, or
+ * `subagent_progress` carries, or `undefined` for any other frame. Each one holds the full progress of its tool or
+ * subagent, so it replaces earlier ones.
+ */
+export function streamSnapshotOf(
+	frame: object,
+	encode: (frame: object) => Iterable<string>,
+): RpcStreamSnapshot | undefined {
+	if (!isRecord(frame)) return undefined;
+	const snapshot = (key: string): RpcStreamSnapshot => ({
+		key,
+		frameType: frameTypeOf(frame),
+		encode: () => encode(frame),
+	});
+	if (frame.type === "tool_execution_update" && typeof frame.toolCallId === "string") {
+		return snapshot(`tool:${frame.toolCallId}`);
+	}
+	if (frame.type === "subagent_progress" && isRecord(frame.payload)) {
+		const progress = frame.payload.progress;
+		if (!isRecord(progress) || typeof progress.id !== "string") return undefined;
+		return snapshot(`subagent:${progress.id}:progress`);
+	}
+	if (frame.type === "subagent_event" && isRecord(frame.payload) && typeof frame.payload.id === "string") {
+		const update = frame.payload.event;
+		if (!isRecord(update) || update.type !== "tool_execution_update" || typeof update.toolCallId !== "string")
+			return undefined;
+		return snapshot(`subagent:${frame.payload.id}:tool:${update.toolCallId}`);
+	}
+	return undefined;
+}
+
+/** The type spool-limit reports count a frame under. */
+function frameTypeOf(frame: object | undefined): string {
+	if (!isRecord(frame) || typeof frame.type !== "string") return "unknown";
+	const event = frame.type === "subagent_event" && isRecord(frame.payload) ? frame.payload.event : undefined;
+	if (isRecord(event) && typeof event.type === "string") return `subagent_event:${event.type}`;
+	return frame.type;
+}
+
 interface Spool {
 	dir: TempDir;
 	file: BunFile;
@@ -98,7 +157,10 @@ interface Spool {
 	written: number;
 }
 
-/** Synchronous event producers spill to disk while the RPC reader applies backpressure. */
+/**
+ * Synchronous event producers spill to disk while the RPC reader applies backpressure. Must-deliver frames and
+ * streamed increments are spooled; superseding snapshots written while output is backlogged are dropped instead.
+ */
 export class RpcOutputWriter {
 	/** Oldest first: the pump reads the head, appends go to the tail. */
 	readonly #spools: Spool[] = [];
@@ -110,6 +172,10 @@ export class RpcOutputWriter {
 	#closing = false;
 	/** Latest merged increment per stream, encoded, held back while output is backlogged. */
 	readonly #held = new Map<string, HeldDelta>();
+	/** Bytes appended to the spool per frame type since the spool last emptied; reported when the cap trips. */
+	readonly #appendedBytesByType = new Map<string, number>();
+	/** Snapshots dropped per frame type since the backlog last drained; reported when the cap trips. */
+	readonly #droppedFramesByType = new Map<string, number>();
 	readonly #maxSpoolBytes: number;
 	readonly #segmentBytes: number;
 	readonly #closeStallMs: number;
@@ -130,11 +196,12 @@ export class RpcOutputWriter {
 		process.once("exit", this.#onExit);
 	}
 
-	write(frames: Iterable<string>): void {
+	/** Writes a must-deliver frame's lines; `frame` names the type the spool-limit report counts them under. */
+	write(frames: Iterable<string>, frame?: object): void {
 		if (this.#failure || this.#closing) return;
 		try {
 			this.#releaseHeld();
-			this.#emit(frames);
+			this.#emit(frames, frameTypeOf(frame));
 		} catch (error) {
 			this.#fail(error);
 		}
@@ -158,13 +225,32 @@ export class RpcOutputWriter {
 			}
 			if (held) {
 				this.#held.delete(update.key);
-				this.#emit(held.lines);
+				this.#emit(held.lines, held.frameType);
 			}
 			if (this.#backlogged) {
-				const { type, contentIndex, delta } = update;
-				this.#held.set(update.key, { type, contentIndex, delta, lines: update.encode(delta) });
+				const { frameType, type, contentIndex, delta } = update;
+				this.#held.set(update.key, { frameType, type, contentIndex, delta, lines: update.encode(delta) });
 			} else {
-				this.#emit(update.encode(update.delta));
+				this.#emit(update.encode(update.delta), update.frameType);
+			}
+		} catch (error) {
+			this.#fail(error);
+		}
+	}
+
+	/**
+	 * Writes a superseding snapshot like {@link write} while the reader keeps up. While output is backlogged it is
+	 * dropped unencoded instead: never held or spooled, since a later snapshot or its stream's end carries its state.
+	 */
+	writeSnapshot(snapshot: RpcStreamSnapshot): void {
+		if (this.#failure || this.#closing) return;
+		try {
+			this.#releaseHeld();
+			if (this.#backlogged) {
+				const type = snapshot.frameType;
+				this.#droppedFramesByType.set(type, (this.#droppedFramesByType.get(type) ?? 0) + 1);
+			} else {
+				this.#emit(snapshot.encode(), snapshot.frameType);
 			}
 		} catch (error) {
 			this.#fail(error);
@@ -200,18 +286,18 @@ export class RpcOutputWriter {
 		return this.#blocked || this.#pumping || this.#spools.length > 0;
 	}
 
-	#emit(frames: Iterable<string>): void {
+	#emit(frames: Iterable<string>, type: string): void {
 		for (const line of frames) {
 			// A write callback can fail the output mid-batch; nothing after that may be spooled.
 			if (this.#failure) return;
-			if (this.#backlogged) this.#append(line);
+			if (this.#backlogged) this.#append(line, type);
 			else this.#write(line);
 		}
 	}
 
 	#releaseHeld(): void {
 		if (this.#held.size === 0) return;
-		for (const held of this.#held.values()) this.#emit(held.lines);
+		for (const held of this.#held.values()) this.#emit(held.lines, held.frameType);
 		this.#held.clear();
 	}
 
@@ -228,11 +314,18 @@ export class RpcOutputWriter {
 		});
 	}
 
-	#append(line: string): void {
+	#append(line: string, type: string): void {
 		const bytes = Buffer.from(line);
 		// Check before allocating or writing: a frame over the limit is never partly spooled.
-		if (bytes.length > this.#maxSpoolBytes - this.#unread)
+		if (bytes.length > this.#maxSpoolBytes - this.#unread) {
+			logger.error("RPC output spool limit exceeded", {
+				maxSpoolBytes: this.#maxSpoolBytes,
+				unreadBytes: this.#unread,
+				appendedBytesByType: Object.fromEntries(this.#appendedBytesByType),
+				droppedFramesByType: Object.fromEntries(this.#droppedFramesByType),
+			});
 			throw new Error(`RPC output spool limit of ${this.#maxSpoolBytes} undelivered bytes exceeded`);
+		}
 		let spool = this.#spools.at(-1);
 		if (!spool || spool.written >= this.#segmentBytes) {
 			const dir = TempDir.createSync("omp-rpc-output-");
@@ -256,6 +349,7 @@ export class RpcOutputWriter {
 			spool.written += written;
 			this.#unread += written;
 		}
+		this.#appendedBytesByType.set(type, (this.#appendedBytesByType.get(type) ?? 0) + bytes.length);
 	}
 
 	#onDrain = (): void => {
@@ -294,6 +388,7 @@ export class RpcOutputWriter {
 			this.#pumping = false;
 			// The backlog drained: held increments must not wait for the next frame.
 			if (!this.#backlogged && !this.#failure) {
+				this.#droppedFramesByType.clear();
 				try {
 					this.#releaseHeld();
 				} catch (error) {
@@ -309,6 +404,7 @@ export class RpcOutputWriter {
 		if (index < 0) return;
 		this.#spools.splice(index, 1);
 		this.#unread -= spool.written - spool.read;
+		if (!this.#spools.length) this.#appendedBytesByType.clear();
 		try {
 			fs.closeSync(spool.fd);
 		} finally {
