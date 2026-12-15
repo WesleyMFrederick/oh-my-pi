@@ -679,6 +679,39 @@ function randomSession(seed: number): { cap: number; ops: OracleOp[] } {
 			case "notice":
 				ops.push({ frame: { type: "notice", message: `notice ${i}` } });
 				break;
+			case "progressBurst": {
+				// The reader pauses on a tool's progress, then a must-deliver burst nearly fills the spool.
+				if (!tools.size) break;
+				const toolCallId = pick([...tools]);
+				ops.push(
+					{
+						frame: {
+							type: "tool_execution_update",
+							toolCallId,
+							toolName: "bash",
+							partialResult: { content: [{ type: "text", text: letter.repeat(small()) }] },
+						},
+					},
+					{ frame: { type: "notice", message: `notice ${i}` } },
+					{ reader: "step" },
+					{ reader: "settle" },
+					{ reader: "step" },
+					{ reader: "settle" },
+				);
+				const nearCap = () => Math.floor(cap * (0.5 + random() * 0.4));
+				ops.push({
+					frame: {
+						type: "response",
+						command: "get_state",
+						success: true,
+						data: { blob: letter.repeat(nearCap()) },
+					},
+				});
+				tools.delete(toolCallId);
+				const result = { content: [{ type: "text", text: letter.repeat(nearCap()) }] };
+				ops.push({ frame: { type: "tool_execution_end", toolCallId, toolName: "bash", result, isError: false } });
+				break;
+			}
 			default:
 				ops.push({ reader: kind });
 		}
