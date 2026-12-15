@@ -25,7 +25,7 @@
 
 ### Fixed
 
-- Fixed RPC sessions exiting when a slow client fell behind on tool or subagent progress: superseded progress and streamed text pieces are skipped while the client lags, and every result and finished message still arrives in order.
+- Fixed RPC sessions exiting when a slow client fell behind on tool or subagent progress: progress updates are skipped while the client lags; streamed text, results and finished messages still arrive in order.
 - Fixed RPC host tools bypassing an agent's tool list: with `--agent` (or `--tools`), `set_host_tools` no longer registers or activates host tools outside that maximum. The response lists them in `withheldToolNames` and omp logs a warning. In RPC mode `--tools` may name host tools, such as `--tools read,read_board`. Before, a read-only agent such as `scout` gained every tool the host offered.
 - Prevent harness-caused failures from switching models; retry overload and unknown failures on the same model, and record fallback causes and triggers in session history, advisor switch records, warnings, and parent task results.
 - Fixed finalized Codex turn-rate limits and generic invalid requests bypassing the harness fallback gate, preserved same-model stale replay repair, and kept advisor model switches out of child task fallback results even when an exact-model or provider chain owns the advisor's fallback.

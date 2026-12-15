@@ -36,7 +36,10 @@ function baseRpcOutput(writer: BaseRpcOutputWriter): (frame: object) => void {
 interface DecodedFrame {
 	type: string;
 	toolCallId?: string;
+	messageId?: string;
+	assistantMessageEvent?: { type: string; contentIndex: number; delta: string };
 	result?: { content: Array<{ text: string }> };
+	data?: { blob: string };
 	payload?: { id?: string; progress?: { id: string; step: number }; event?: DecodedFrame };
 	partialResult?: { content: Array<{ text: string }> };
 	message?: string;
@@ -151,7 +154,7 @@ it("keeps serving a reader that drains slower than output arrives, past the spoo
 	}
 });
 
-it("drops a tool's held progress at its end instead of spooling it past the limit behind a large response", async () => {
+it("drops a tool's progress written while the reader lags, so a large response leaves room for the tool's end", async () => {
 	const { sink, chunks, resume } = manualSink();
 	const failures: Error[] = [];
 	const writer = new RpcOutputWriter(sink, error => failures.push(error), { maxSpoolBytes: 256 * 1024 });
@@ -179,10 +182,28 @@ it("drops a tool's held progress at its end instead of spooling it past the limi
 	expect(frames[2].result).toEqual(result);
 });
 
+/** Concatenated streamed text per message stream, content block and delta type, in delivery order. */
+function deliveredText(frames: DecodedFrame[]): Record<string, string> {
+	const text: Record<string, string> = {};
+	for (const frame of frames) {
+		const stream =
+			frame.type === "message_update"
+				? `message:${frame.messageId}`
+				: frame.type === "subagent_event" && frame.payload?.event?.type === "message_update"
+					? `subagent:${frame.payload.id}`
+					: undefined;
+		const event = stream === undefined ? undefined : (frame.payload?.event ?? frame).assistantMessageEvent;
+		if (!event) continue;
+		const key = `${stream}|${event.contentIndex}|${event.type}`;
+		text[key] = (text[key] ?? "") + event.delta;
+	}
+	return text;
+}
+
 for (const blobKiB of [214, 180]) {
-	it(`drops a held text delta at its barrier while the reader lags, so a ${blobKiB} KiB response leaves room for the message end`, async () => {
+	it(`delivers a held text delta spooled before the next frame, and a ${blobKiB} KiB response still leaves room for the message end`, async () => {
 		const { sink, chunks, resume, step, written } = manualSink();
-		spyOn(logger, "warn").mockImplementation(() => {});
+		const spoolReads = trackSpoolReads();
 		const failures: Error[] = [];
 		const writer = new RpcOutputWriter(sink, error => failures.push(error), { maxSpoolBytes: 368 * 1024 });
 		const output = rpcOutput(writer);
@@ -203,9 +224,12 @@ for (const blobKiB of [214, 180]) {
 			// The reader takes a little and stops again; the delta stays held behind it.
 			step();
 			await written('"type":"message_start"');
+			// The notice spools the held delta ahead of it; the reader then catches up through the notice.
 			output({ type: "notice", message: "still working" });
-			step();
-			await written('"type":"notice"');
+			while (!chunks.some(chunk => chunk.includes('"type":"notice"'))) {
+				step();
+				await spoolReads.settle();
+			}
 			output({
 				type: "response",
 				command: "get_state",
@@ -225,44 +249,34 @@ for (const blobKiB of [214, 180]) {
 		expect(frames.map(frame => frame.type)).toEqual([
 			"ready",
 			"message_start",
+			"message_update",
 			"notice",
 			"response",
 			"message_end",
 			"tool_execution_end",
 		]);
-		expect(frames[5].result).toEqual(result);
+		expect(deliveredText(frames)).toEqual({ "message:m|0|text_delta": delta });
+		expect(frames[6].result).toEqual(result);
 	});
 }
 
-it("counts a subagent delta dropped at its barrier under subagent_event:message_update in the spool-limit log", async () => {
+it("counts progress dropped while the reader lags by frame type in the spool-limit log, never as spooled bytes", async () => {
 	const { sink } = manualSink();
-	spyOn(logger, "warn").mockImplementation(() => {});
 	const error = spyOn(logger, "error").mockImplementation(() => {});
 	const failures: Error[] = [];
 	const writer = new RpcOutputWriter(sink, failure => failures.push(failure), { maxSpoolBytes: 64 * 1024 });
 	const output = rpcOutput(writer);
-	const text = "s".repeat(1024);
+	const partialResult = { content: [{ type: "text", text: "u".repeat(1024) }] };
 	try {
 		// The reader has stopped: everything after this frame waits.
 		output({ type: "ready" });
+		output({ type: "tool_execution_update", toolCallId: "T", toolName: "bash", partialResult });
 		output({
 			type: "subagent_event",
-			payload: {
-				id: "S",
-				event: {
-					type: "message_update",
-					assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text },
-				},
-			},
+			payload: { id: "S", event: { type: "tool_execution_update", toolCallId: "st", partialResult } },
 		});
-		// The subagent message's end drops its held delta: the reader still lags.
-		output({
-			type: "subagent_event",
-			payload: {
-				id: "S",
-				event: { type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } },
-			},
-		});
+		output({ type: "subagent_progress", payload: { progress: { id: "S", step: 1 } } });
+		output({ type: "notice", message: "still working" });
 		output({ type: "response", command: "get_state", success: true, data: { blob: "b".repeat(128 * 1024) } });
 		expect(failures).toHaveLength(1);
 		await expect(writer.close()).rejects.toThrow("spool limit");
@@ -271,14 +285,97 @@ it("counts a subagent delta dropped at its barrier under subagent_event:message_
 	}
 	const call = error.mock.calls.find(([message]) => message === "RPC output spool limit exceeded");
 	const context = call?.[1] as
-		| { appendedBytesByType: Record<string, number>; droppedBytesByType: Record<string, number> }
+		| { appendedBytesByType: Record<string, number>; droppedFramesByType: Record<string, number> }
 		| undefined;
-	expect(context?.droppedBytesByType).toEqual({ "subagent_event:message_update": text.length });
-	expect(context?.appendedBytesByType).not.toHaveProperty("subagent_event:message_update");
+	expect(context?.droppedFramesByType).toEqual({
+		tool_execution_update: 1,
+		"subagent_event:tool_execution_update": 1,
+		subagent_progress: 1,
+	});
+	expect(context?.appendedBytesByType).toHaveProperty("notice");
+	expect(context?.appendedBytesByType).not.toHaveProperty("tool_execution_update");
+});
+
+it("delivers a response and a tool result after progress the reader paused on, where the pre-PR writer does", async () => {
+	const spoolReads = trackSpoolReads();
+	const response = { type: "response", command: "get_state", success: true, data: { blob: "b".repeat(12 * 1024) } };
+	const result = { content: [{ type: "text", text: "r".repeat(12 * 1024) }] };
+	/** Pauses the reader on the tool's progress, then sends a must-deliver burst that nearly fills a 16 KiB spool. */
+	const run = async (
+		{ step, resume }: { step(): void; resume(): void },
+		output: (frame: object) => void,
+		close: () => Promise<void>,
+	) => {
+		// The reader has stopped: everything after this frame waits.
+		output({ type: "ready" });
+		output({ type: "tool_execution_start", toolCallId: "T", toolName: "bash", args: {} });
+		output({
+			type: "tool_execution_update",
+			toolCallId: "T",
+			toolName: "bash",
+			partialResult: { content: [{ type: "text", text: "u".repeat(3 * 1024) }] },
+		});
+		output({ type: "notice", message: "still working" });
+		step();
+		await spoolReads.settle();
+		step();
+		await spoolReads.settle();
+		output(response);
+		output({ type: "tool_execution_end", toolCallId: "T", toolName: "bash", result, isError: false });
+		resume();
+		await close();
+	};
+	const options = { maxSpoolBytes: 16 * 1024 };
+	const base = manualSink();
+	const baseFailures: Error[] = [];
+	const baseWriter = new BaseRpcOutputWriter(base.sink, error => baseFailures.push(error), options);
+	const current = manualSink();
+	const failures: Error[] = [];
+	const writer = new RpcOutputWriter(current.sink, error => failures.push(error), options);
+	try {
+		await run(base, baseRpcOutput(baseWriter), () => baseWriter.close());
+		await run(current, rpcOutput(writer), () => writer.close().catch(() => {}));
+	} finally {
+		base.sink.destroy();
+		current.sink.destroy();
+	}
+	const mustDeliver = (chunks: Buffer[]) =>
+		decodeFrames(chunks).filter(frame => frame.type === "response" || frame.type === "tool_execution_end");
+	expect(baseFailures).toEqual([]);
+	expect(mustDeliver(base.chunks).map(frame => frame.type)).toEqual(["response", "tool_execution_end"]);
+	expect(failures.map(failure => failure.message)).toEqual([]);
+	const [deliveredResponse, end] = mustDeliver(current.chunks);
+	expect(deliveredResponse?.data).toEqual(response.data);
+	expect(end?.result).toEqual(result);
+});
+
+it("retains no progress written while the reader is stopped, so none is delivered once it resumes", async () => {
+	const { sink, chunks, resume } = manualSink();
+	const failures: Error[] = [];
+	const writer = new RpcOutputWriter(sink, error => failures.push(error));
+	const output = rpcOutput(writer);
+	try {
+		// The reader has stopped: everything after this frame waits.
+		output({ type: "ready" });
+		for (const toolCallId of ["A", "B", "C"]) {
+			output({
+				type: "tool_execution_update",
+				toolCallId,
+				toolName: "bash",
+				partialResult: { content: [{ type: "text", text: toolCallId.repeat(4 * 1024) }] },
+			});
+		}
+		resume();
+		await writer.close();
+	} finally {
+		sink.destroy();
+	}
+	expect(failures).toEqual([]);
+	expect(decodeFrames(chunks).map(frame => frame.type)).toEqual(["ready"]);
 });
 
 it("keeps a flood of tool and subagent progress off the spool while the reader is stopped", async () => {
-	const { sink, chunks, resume, written } = manualSink();
+	const { sink, chunks, resume } = manualSink();
 	const failures: Error[] = [];
 	const writer = new RpcOutputWriter(sink, error => failures.push(error), { maxSpoolBytes: 1024 * 1024 });
 	const output = rpcOutput(writer);
@@ -311,8 +408,6 @@ it("keeps a flood of tool and subagent progress off the spool while the reader i
 		}
 		emit({ type: "tool_execution_end", toolCallId: "T", toolName: "bash", result, isError: false });
 		resume();
-		// Close drops held snapshots: let the drain deliver them first. A failed output delivers nothing more.
-		if (failures.length === 0) await written('{"type":"subagent_event"');
 		await writer.close();
 	} finally {
 		sink.destroy();
@@ -322,19 +417,14 @@ it("keeps a flood of tool and subagent progress off the spool while the reader i
 	expect(offered).toBeGreaterThan(1024 * 1024 * 1024);
 	expect(delivered).toBeLessThan(4 * 1024 * 1024);
 	const frames = decodeFrames(chunks);
-	expect(frames.filter(frame => frame.type === "tool_execution_update")).toEqual([]);
+	// Progress from the stalled period, the subagent's included, is dropped rather than delivered after the drain.
+	expect(frames.filter(frame => isDroppable(frame))).toEqual([]);
 	expect(
 		frames
 			.filter(frame => frame.type === "notice" || frame.type === "tool_execution_end")
 			.map(frame => frame.message ?? frame.type),
 	).toEqual([...notices, "tool_execution_end"]);
 	expect(frames.find(frame => frame.type === "tool_execution_end")?.result).toEqual(result);
-	// S never ended: its newest progress and newest tool update arrive once, after the backlog drains.
-	expect(frames.slice(-2)).toEqual([
-		{ type: "subagent_progress", payload: { progress: { id: "S", step: 9990 } } },
-		{ type: "subagent_event", payload: { id: "S", event: toolUpdate("st", 9990) } },
-	] as DecodedFrame[]);
-	expect(frames.filter(frame => frame.type.startsWith("subagent_"))).toHaveLength(2);
 });
 
 it("fails close when a connected reader stops draining and removes its spool", async () => {
@@ -437,6 +527,7 @@ function randomSession(seed: number): { cap: number; ops: OracleOp[] } {
 		"stall",
 		"settle",
 		"settle",
+		"progressBurst",
 	] as const;
 	const count = 20 + int(50);
 	for (let i = 0; i < count; i++) {
@@ -675,12 +766,26 @@ it("delivers every must-deliver frame the pre-PR writer delivered, over random s
 		}
 		// Once both fail, what reached the reader depends on which bytes each had in flight when it failed.
 		if (failures.length) continue;
-		const expected = decodeFrames(base.chunks).filter(frame => !isDroppable(frame));
-		const delivered = decodeFrames(current.chunks).filter(frame => !isDroppable(frame));
+		const baseFrames = decodeFrames(base.chunks);
+		const currentFrames = decodeFrames(current.chunks);
+		const expected = baseFrames.filter(frame => !isDroppable(frame));
+		const delivered = currentFrames.filter(frame => !isDroppable(frame));
 		const compared = baseFailures.length ? delivered.slice(0, expected.length) : delivered;
 		if (!Bun.deepEquals(compared, expected)) {
 			const types = (frames: DecodedFrame[]) => frames.map(frame => frame.type).join(",");
 			mismatches.push(`seed ${seed}: delivered [${types(delivered)}], pre-PR writer [${types(expected)}]`);
+			continue;
+		}
+		// Clients append streamed increments: the text they rebuild must match the pre-PR writer's.
+		if (baseFailures.length) continue;
+		const text = deliveredText(currentFrames);
+		const baseText = deliveredText(baseFrames);
+		if (!Bun.deepEquals(text, baseText)) {
+			const streams = [...new Set([...Object.keys(text), ...Object.keys(baseText)])];
+			const differing = streams.filter(stream => text[stream] !== baseText[stream]);
+			mismatches.push(
+				`seed ${seed}: streamed text differs for ${differing.map(stream => `${stream} (${text[stream]?.length ?? 0} vs ${baseText[stream]?.length ?? 0} chars)`).join(", ")}`,
+			);
 		}
 	}
 	expect(mismatches).toEqual([]);
