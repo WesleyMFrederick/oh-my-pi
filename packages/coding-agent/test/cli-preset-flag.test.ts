@@ -9,7 +9,7 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
 async function launch(args: string[]): Promise<{ exitCode: number; stderr: string }> {
 	using dir = TempDir.createSync("omp-preset-flag-");
-	return runBun([cliEntry, "--no-session", ...args], dir.path(), {
+	return await runBun([cliEntry, "--no-session", ...args], dir.path(), {
 		...process.env,
 		PI_CODING_AGENT_DIR: dir.join("agent"),
 		PI_TEST_RUNTIME: "1",
