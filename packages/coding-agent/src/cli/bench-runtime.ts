@@ -53,7 +53,7 @@ export function resolveBenchOutput(deps: BenchOutputDeps): Required<BenchOutputD
 
 /** Build stdout/stderr {@link LiveBoardOutput} adapters bound to `deps`, disabling TTY chrome in `--json` mode. */
 export function createBenchBoardOutputs(
-	deps: BenchOutputDeps & { stdoutIsTTY?: boolean },
+	deps: BenchOutputDeps & { stdoutIsTTY?: boolean; stdoutColumns?: number },
 	json: boolean,
 ): {
 	stdout: LiveBoardOutput;
@@ -67,7 +67,7 @@ export function createBenchBoardOutputs(
 	const stdout: LiveBoardOutput = {
 		isTTY: interactive && !json,
 		get columns() {
-			return process.stdout.columns;
+			return deps.stdoutColumns ?? process.stdout.columns;
 		},
 		get rows() {
 			return process.stdout.rows;

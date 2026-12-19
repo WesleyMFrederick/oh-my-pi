@@ -27,6 +27,8 @@ const TRUNKS = ["upstream/main", "origin/main", "origin/wesley/dev"] as const sa
 // warnings like everything else.
 const VENDORED_FORK_EXCLUDES = [
 	"--exclude",
+	"candle-metal-kernels",
+	"--exclude",
 	"jaq-core",
 	"--exclude",
 	"jaq-json",

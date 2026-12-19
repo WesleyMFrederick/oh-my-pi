@@ -9,6 +9,7 @@ import { withStatsSyncLock } from "@oh-my-pi/omp-stats/aggregator";
 import { isCompressScratchPath } from "@oh-my-pi/omp-stats/parser";
 import {
 	errorMessage,
+	type FileLockHandle,
 	formatBytes,
 	getAgentDir,
 	getBlobsDir,
@@ -17,15 +18,18 @@ import {
 	getHistoryDbPath,
 	getModelDbPath,
 	getReportsDir,
+	getSessionOwnersDir,
 	getSessionsDir,
 	getStatsDbPath,
 	getTerminalSessionsDir,
+	getTestTempDir,
 	hashPath,
+	isBunTestRuntime,
 	isPidAlive,
 	normalizePathForComparison,
 	pathExists,
 	readLines,
-	type FileLockHandle,
+	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
@@ -49,6 +53,7 @@ import {
 } from "../session/session-db-purge";
 import { readSessionHeaderId } from "../session/session-loader";
 import { FileSessionStorage, SESSION_STAGING_RE, tryAcquireSessionLease } from "../session/session-storage";
+import type { LeaseHandle } from "../session/lease-client";
 import {
 	type CompressCandidate,
 	type CompressMethod,
@@ -1117,7 +1122,9 @@ async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
 		errors: [],
 	};
 	for (const candidate of options.track.each("Scanning stale entries", candidates)) {
-		const lease = candidate.ownedSession ? await tryAcquireSessionFileLease(candidate.ownedSession) : undefined;
+		const lease = candidate.ownedSession
+			? await tryAcquireSessionFileLease(candidate.ownedSession, getSessionsDir(options.agentDir))
+			: undefined;
 		if (lease === null) continue;
 		try {
 			result[candidate.kind] += 1;
@@ -1146,10 +1153,13 @@ async function runStaleGc(options: ResolvedGcOptions): Promise<StaleGcResult> {
  * bytes of a session, so no running writer owns such a file (and candidates
  * are past the write grace, so none is mid-write).
  */
-async function tryAcquireSessionFileLease(sessionFile: string): Promise<FileLockHandle | null | undefined> {
+async function tryAcquireSessionFileLease(
+	sessionFile: string,
+	profile: string,
+): Promise<LeaseHandle | null | undefined> {
 	try {
 		const sessionId = await readSessionHeaderId(sessionFile);
-		return sessionId === undefined ? undefined : tryAcquireSessionLease(sessionId);
+		return sessionId === undefined ? undefined : tryAcquireSessionLease(sessionId, profile);
 	} catch {
 		return null;
 	}
@@ -2159,7 +2169,7 @@ async function runArchiveGc(
 			continue;
 		}
 		// An unreadable tree has an unknown owner, which counts as live.
-		const leases = await tryAcquireArchiveLeases(session.path).catch(() => null);
+		const leases = await tryAcquireArchiveLeases(session.path, sessionsRoot).catch(() => null);
 		if (leases === null) {
 			result.skippedActive += 1;
 			continue;
@@ -2193,10 +2203,10 @@ async function runArchiveGc(
 	const archivedSessionIds: string[] = [];
 	const archivedSessions: SessionInfo[] = [];
 	for (const candidate of options.track.each("Archiving sessions", candidates)) {
-		let leases: FileLockHandle[] | null = null;
+		let leases: LeaseHandle[] | null = null;
 		try {
 			// Retaken since the scan, and held through the move so no omp process resumes the session mid-move.
-			leases = await tryAcquireArchiveLeases(candidate.session.path);
+			leases = await tryAcquireArchiveLeases(candidate.session.path, sessionsRoot);
 			if (leases === null) {
 				result.skippedActive += 1;
 				continue;
@@ -2255,18 +2265,19 @@ async function readArtifactSessionId(file: string): Promise<string | undefined> 
 async function tryAcquireSessionTreeLeases(
 	transcript: string,
 	files: string[],
-): Promise<{ leases: FileLockHandle[]; transcripts: Set<string> } | null> {
-	const leases: FileLockHandle[] = [];
+	profile: string,
+): Promise<{ leases: LeaseHandle[]; transcripts: Set<string>; sessionIds: Set<string> } | null> {
+	const leases: LeaseHandle[] = [];
 	const leasedIds = new Set<string>();
 	const transcripts = new Set<string>([transcript]);
 	for (const file of files) {
-		let lease: FileLockHandle | null;
+		let lease: LeaseHandle | null;
 		try {
 			const sessionId = await readArtifactSessionId(file);
 			if (sessionId === undefined) continue;
 			transcripts.add(file);
 			if (leasedIds.has(sessionId)) continue;
-			lease = tryAcquireSessionLease(sessionId);
+			lease = tryAcquireSessionLease(sessionId, profile);
 			if (lease) leasedIds.add(sessionId);
 		} catch (error) {
 			if (codeOf(error) === "ENOENT") continue;
@@ -2278,15 +2289,67 @@ async function tryAcquireSessionTreeLeases(
 		}
 		leases.push(lease);
 	}
-	return { leases, transcripts };
+	return { leases, transcripts, sessionIds: leasedIds };
+}
+
+const TEST_LEGACY_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
+
+function legacySessionOwnersDir(): string {
+	const exported = process.env[TEST_LEGACY_SESSION_OWNERS_DIR_ENV];
+	if (exported) return exported;
+	if (isBunTestRuntime()) return getTestTempDir("omp-test-session-owners");
+	return getSessionOwnersDir();
+}
+
+/**
+ * Legacy OS file-lock path held by pre-upgrade omp processes (before daemon-backed
+ * session leases). Matches `sessionLeasePath` from pre-upgrade `session-storage.ts`.
+ */
+export async function legacySessionLeasePath(sessionId: string): Promise<string> {
+	const name = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
+		? sessionId
+		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
+	const dir = legacySessionOwnersDir();
+	if (process.platform !== "win32") {
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		const st = await fs.lstat(dir);
+		const uid = process.getuid?.();
+		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
+		}
+	}
+	return path.join(dir, name);
+}
+
+/**
+ * Acquire and hold legacy OS session file locks for every session id in the tree.
+ * Returns `null` (releasing any acquired so far) if a pre-upgrade process holds a lock
+ * or the lock directory cannot be probed safely.
+ */
+async function tryAcquireLegacySessionLocks(sessionIds: ReadonlySet<string>): Promise<FileLockHandle[] | null> {
+	const locks: FileLockHandle[] = [];
+	for (const sessionId of sessionIds) {
+		let lock: FileLockHandle | null;
+		try {
+			lock = tryAcquireFileLock(await legacySessionLeasePath(sessionId));
+		} catch {
+			lock = null;
+		}
+		if (lock === null) {
+			for (const held of locks) held.release();
+			return null;
+		}
+		locks.push(lock);
+	}
+	return locks;
 }
 
 /**
  * Leases of every transcript in the session tree at `transcript`, for archiving
  * ({@link tryAcquireSessionTreeLeases}). Null while any of them is live.
  */
-async function tryAcquireArchiveLeases(transcript: string): Promise<FileLockHandle[] | null> {
-	const tree = await tryAcquireSessionTreeLeases(transcript, await collectSessionFiles(transcript));
+async function tryAcquireArchiveLeases(transcript: string, profile: string): Promise<LeaseHandle[] | null> {
+	const tree = await tryAcquireSessionTreeLeases(transcript, await collectSessionFiles(transcript), profile);
 	return tree?.leases ?? null;
 }
 
@@ -2361,9 +2424,9 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			}
 		}
 		if (candidates.length === 0) continue;
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
 		try {
-			tree = await tryAcquireSessionTreeLeases(transcript, files);
+			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
 			if (tree === null) {
 				result.skippedLive += 1;
 				continue;
@@ -2375,7 +2438,7 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 				result.allocatedBefore += candidate.allocated;
 			}
 			if (!options.apply) continue;
-			const batch = await compressFilesInPlace(candidates, method, tree.transcripts);
+			const batch = await compressFilesInPlace(candidates, method, tree.transcripts, sessionsRoot);
 			result.compressed += batch.compressed;
 			result.allocatedAfter += batch.allocatedAfter;
 			result.errors.push(...batch.errors);
@@ -2488,7 +2551,8 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		if (options.onlySessions) result.errors.push(`${log}: listed in --only-sessions but skipped (${reason})`);
 	};
 	for (const transcript of options.track.each("Scanning model-call logs", transcripts)) {
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: { leases: LeaseHandle[]; transcripts: Set<string>; sessionIds: Set<string> } | null = null;
+		let legacyLocks: FileLockHandle[] | null = null;
 		try {
 			const files = await collectSessionFiles(transcript);
 			const present = new Set(files);
@@ -2504,10 +2568,26 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				}
 			}
 			if (quiet.length === 0) continue;
-			tree = await tryAcquireSessionTreeLeases(transcript, files);
+			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
 			if (tree === null) {
 				result.skippedLive += quiet.length;
 				for (const { log } of quiet) reportListedSkip(log, "session is live");
+				continue;
+			}
+			// Model-call backfill rewrites logs in place; an offline/process-local lease
+			// cannot rule out another running process owning a session in this tree.
+			if (tree.leases.length > 0 && !tree.leases.every(lease => lease.verified)) {
+				result.skippedLive += quiet.length;
+				for (const { log } of quiet)
+					reportListedSkip(log, "session ownership could not be verified (daemon offline)");
+				continue;
+			}
+			// Pre-upgrade omp processes hold OS file locks rather than daemon leases;
+			// acquire and hold those locks too so a still-running older process is respected.
+			legacyLocks = await tryAcquireLegacySessionLocks(tree.sessionIds);
+			if (legacyLocks === null) {
+				result.skippedLive += quiet.length;
+				for (const { log } of quiet) reportListedSkip(log, "pre-upgrade session lock is held");
 				continue;
 			}
 			for (const { transcript: owner, log } of quiet) {
@@ -2564,6 +2644,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 			result.errors.push(`${transcript}: ${errorMessage(error)}`);
 		} finally {
 			// Held through the rewrite so no omp process resumes the session mid-swap.
+			for (const held of legacyLocks ?? []) held.release();
 			for (const held of tree?.leases ?? []) held.release();
 		}
 	}
@@ -2624,7 +2705,8 @@ async function applyStripPlans(
  * at a time.
  */
 async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Promise<StripGcResult> {
-	const transcripts = await collectTranscriptFiles(getSessionsDir(options.agentDir));
+	const sessionsRoot = getSessionsDir(options.agentDir);
+	const transcripts = await collectTranscriptFiles(sessionsRoot);
 	const idleBeforeMs = Date.now() - Math.max(options.stripAfterDays * DAY_MS, GC_WRITE_GRACE_MS);
 	const result: StripGcResult = {
 		scanned: transcripts.length,
@@ -2635,7 +2717,7 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 		bytes: 0,
 		errors: [],
 	};
-	const storage = new FileSessionStorage();
+	const storage = new FileSessionStorage(sessionsRoot);
 	const verb = options.apply ? "Stripping" : "Scanning";
 	const pool = {
 		concurrency: STRIP_CONCURRENCY,
@@ -2643,13 +2725,13 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 			`${options.apply ? `${result.stripped}/${result.wouldStrip} stripped` : `${result.wouldStrip} to strip`}, ${formatBytes(result.bytes)}`,
 	};
 	await options.track.pool(`${verb} sessions`, transcripts, pool, async transcript => {
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
 		try {
 			if (!(await isIdleTranscript(transcript, idleBeforeMs))) return;
 			const files = await collectSessionFiles(transcript);
 			const plans = await planStrips(files, idleBeforeMs, file => file === transcript, result.errors);
 			if (plans.length === 0) return;
-			tree = await tryAcquireSessionTreeLeases(transcript, files);
+			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
 			if (tree === null) {
 				result.skippedLive += 1;
 				return;
@@ -2676,7 +2758,9 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 		if (!plan) return;
 		// Nothing resumes a gzipped archive; a plain transcript in an archived
 		// artifact tree can still be opened by path.
-		const lease = file.endsWith(COMPRESSED_SESSION_SUFFIX) ? undefined : await tryAcquireSessionFileLease(file);
+		const lease = file.endsWith(COMPRESSED_SESSION_SUFFIX)
+			? undefined
+			: await tryAcquireSessionFileLease(file, sessionsRoot);
 		if (lease === null) {
 			result.skippedLive += 1;
 			return;

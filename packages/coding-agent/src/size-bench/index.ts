@@ -42,6 +42,7 @@ export interface SizeBenchDependencies extends BenchOutputDeps {
 	now?: () => number;
 	randomSessionId?: () => string;
 	stdoutIsTTY?: boolean;
+	stdoutColumns?: number;
 }
 
 /** Resolve selectors, run all probes with a live board, and print the ranked scoreboard. */

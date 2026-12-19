@@ -212,6 +212,7 @@ describe("wm-bench", () => {
 				writeStderr: () => {},
 				setExitCode: () => {},
 				stdoutIsTTY: true,
+				stdoutColumns: 160,
 			},
 		);
 		const plain = Bun.stripANSI(ttyOut);
