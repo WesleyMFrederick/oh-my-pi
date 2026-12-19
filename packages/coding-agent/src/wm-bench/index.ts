@@ -47,6 +47,7 @@ export interface WmBenchDependencies extends BenchOutputDeps {
 	now?: () => number;
 	randomSessionId?: () => string;
 	stdoutIsTTY?: boolean;
+	stdoutColumns?: number;
 }
 
 /** Resolve selectors, run every model with live progress, and render the ranked scoreboard. */

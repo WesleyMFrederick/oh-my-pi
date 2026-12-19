@@ -47,6 +47,7 @@ export interface IfBenchDependencies extends BenchOutputDeps {
 	randomSessionId?: () => string;
 	sleep?: (ms: number) => Promise<void>;
 	stdoutIsTTY?: boolean;
+	stdoutColumns?: number;
 }
 
 /** Resolve selectors, run every thread, and render the live board plus scoreboard. */
