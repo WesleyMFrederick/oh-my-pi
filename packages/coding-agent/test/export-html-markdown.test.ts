@@ -36,27 +36,36 @@ describe("HTML export Markdown", () => {
 		return [user.id, skill.id].map(id => document.getElementById(`entry-${id}`)!);
 	}
 
-	test("renders attached images above Markdown in user messages and skill prompts", () => {
-		for (const row of renderMixedRows(image)) {
-			const markdown = row.querySelector(".message-images ~ .markdown-content");
-			expect(markdown?.textContent?.trim()).toBe("Review this diagram");
-			expect(markdown?.querySelector("strong")?.textContent).toBe("Review");
-			expect(Array.from(row.querySelectorAll("img"), img => img.getAttribute("src"))).toEqual([imageSrc]);
-		}
+	test("renders attached images with Markdown in user messages and skill prompts", () => {
+		const [user, skill] = renderMixedRows(image);
+		const userMarkdown = user.querySelector(".message-images ~ .markdown-content");
+		expect(userMarkdown?.textContent?.trim()).toBe("Review this diagram");
+		expect(userMarkdown?.querySelector("strong")?.textContent).toBe("Review");
+		expect(Array.from(user.querySelectorAll("img"), img => img.getAttribute("src"))).toEqual([imageSrc]);
+
+		// Fork PR #4 renders custom_message blocks in array order rather than hoisting images above text.
+		const skillMarkdown = skill.querySelector(".markdown-content");
+		expect(skill.querySelector(".markdown-content ~ .message-images")).not.toBeNull();
+		expect(skillMarkdown?.textContent?.trim()).toBe("Review this diagram");
+		expect(skillMarkdown?.querySelector("strong")?.textContent).toBe("Review");
+		expect(Array.from(skill.querySelectorAll("img"), img => img.getAttribute("src"))).toEqual([imageSrc]);
 	});
 
-	test("keeps quotes and ampersands in an image source inside the src attribute", () => {
+	test("keeps quotes and ampersands safe in user images and drops non-base64 custom_message payloads", () => {
 		const attachment = { ...image, data: '"A&amp;B"' };
-		for (const row of renderMixedRows(attachment)) {
-			const img = row.querySelector(".message-images > img")!;
-			expect(row.querySelectorAll("img")).toHaveLength(1);
-			expect(img.parentElement!.childNodes).toHaveLength(1);
-			expect(Array.from(img.attributes, attr => attr.name).sort()).toEqual(["class", "src"]);
-			expect(img.getAttribute("src")).toBe(`data:${attachment.mimeType};base64,${attachment.data}`);
-		}
+		const [user, skill] = renderMixedRows(attachment);
+		const img = user.querySelector(".message-images > img")!;
+		expect(user.querySelectorAll("img")).toHaveLength(1);
+		expect(img.parentElement!.childNodes).toHaveLength(1);
+		expect(Array.from(img.attributes, attr => attr.name).sort()).toEqual(["class", "src"]);
+		expect(img.getAttribute("src")).toBe(`data:${attachment.mimeType};base64,${attachment.data}`);
+
+		// Fork PR #4 strictly validates base64 image data (/^[a-z0-9+/=\s]*$/i) in custom_message and omits invalid payloads.
+		expect(skill.querySelectorAll("img")).toHaveLength(0);
+		expect(skill.textContent).not.toContain(attachment.data);
 	});
 
-	test("renders image-only and text-only custom messages without exposing hidden entries", () => {
+	test("renders image-only, text-only, and hidden custom messages", () => {
 		const note = { type: "custom_message", customType: "note", display: true, timestamp: "2026-01-01T00:00:00Z" };
 		const entries = [
 			{ ...note, id: "image", parentId: null, content: [image] },
@@ -75,7 +84,8 @@ describe("HTML export Markdown", () => {
 		const { document } = renderExportViewer(entries, "string");
 		expect(document.querySelector("#entry-image img")?.getAttribute("src")).toBe(imageSrc);
 		expect(document.getElementById("entry-image")?.textContent).not.toContain(image.data);
-		expect(document.getElementById("entry-hidden")).toBeNull();
+		// Fork PR #4 preserves display: false custom_message entries in exports labeled "hidden in terminal".
+		expect(document.getElementById("entry-hidden")?.textContent).toContain("hidden in terminal");
 		expect(document.querySelector("#entry-text h2")?.textContent).toBe("Notes");
 		expect(document.querySelector("#entry-text p")?.textContent).toBe("Second block");
 		expect(document.querySelector("#entry-string em")?.textContent).toBe("Done");
