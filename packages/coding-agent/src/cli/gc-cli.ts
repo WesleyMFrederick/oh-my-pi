@@ -2494,7 +2494,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		if (options.onlySessions) result.errors.push(`${log}: listed in --only-sessions but skipped (${reason})`);
 	};
 	for (const transcript of options.track.each("Scanning model-call logs", transcripts)) {
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
 		try {
 			const files = await collectSessionFiles(transcript);
 			const present = new Set(files);
@@ -2510,7 +2510,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				}
 			}
 			if (quiet.length === 0) continue;
-			tree = await tryAcquireSessionTreeLeases(transcript, files);
+			tree = await tryAcquireSessionTreeLeases(transcript, files, sessionsRoot);
 			if (tree === null) {
 				result.skippedLive += quiet.length;
 				for (const { log } of quiet) reportListedSkip(log, "session is live");

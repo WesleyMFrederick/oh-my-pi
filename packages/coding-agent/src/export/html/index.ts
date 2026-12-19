@@ -237,7 +237,9 @@ async function collectExportSubSessions(
 	const subSessionDir = transcript.slice(0, -".jsonl".length);
 	for (const [key, sub] of Object.entries(subSessions)) {
 		sub.header = sessionHeaderForExport(sub.header);
-		sub.entries = entriesForExport(await resolveModelCallEntries(path.join(subSessionDir, `${key}.jsonl`), sub.entries));
+		sub.entries = entriesForExport(
+			await resolveModelCallEntries(path.join(subSessionDir, `${key}.jsonl`), sub.entries),
+		);
 	}
 	return subSessions;
 }

@@ -1199,7 +1199,7 @@ export class SessionTools {
 		const id = formatModelString(model);
 		const template = matchModelPattern(systemPromptTemplatePatterns.get(settings), id) ?? "";
 		const shown = cfgIncludeModelInPrompt.get(settings) ? id : "";
-		const inline = shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), model.id);
+		const inline = shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), model.id, model.provider);
 		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}`;
 	}
 
