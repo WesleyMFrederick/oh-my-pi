@@ -23,10 +23,10 @@ export interface EvalToolDescriptionOptions {
 	waitTool?: boolean;
 	/** A pool's result starts a new turn after the turn ends: tell blocked callers to end the turn, not `wait`. Default: false. */
 	turnEndDelivers?: boolean;
-	/** Enabled preludes; each becomes an `help://eval/<name>` doc topic, inlined when it asks to be. */
+	/** Enabled preludes; each becomes an `help://eval/<name>` doc topic. */
 	preludes?: readonly Pick<
 		EvalPreludeDefinition,
-		"name" | "documentation" | "summary" | "inlineDocumentation" | "firstCallDocumentation"
+		"name" | "documentation" | "summary" | "firstCallDocumentation" | "hasFirstCallGuide" | "topics"
 	>[];
 	/** The session can send first-call guides; without it such a prelude is listed as read-first. */
 	firstCallGuides?: boolean;
@@ -77,6 +77,11 @@ export function getEvalDocTopics(options: EvalToolDescriptionOptions = {}): Reco
 	for (const prelude of options.preludes ?? []) {
 		const doc = prelude.documentation.trim();
 		if (doc) topics[prelude.name] = doc;
+		const extra = prelude.topics;
+		for (const key in extra) {
+			const sub = extra[key].trim();
+			if (sub) topics[`${prelude.name}.${key}`] = sub;
+		}
 	}
 	return topics;
 }
