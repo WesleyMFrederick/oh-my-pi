@@ -1507,6 +1507,14 @@ export function getInstallId(): string {
 	return next;
 }
 
+/**
+ * Directory naming pre-upgrade session ownership file locks (~/.omp/run/session-owners;
+ * XDG default: $XDG_STATE_HOME/omp/run/session-owners). Shared across profiles.
+ */
+export function getSessionOwnersDir(): string {
+	return dirs.baseRootSubdir(path.join("run", "session-owners"), "state");
+}
+
 /** Test-only: clear cached install id. Never call from production code. */
 export function __resetInstallIdCacheForTests(): void {
 	cachedInstallId = null;

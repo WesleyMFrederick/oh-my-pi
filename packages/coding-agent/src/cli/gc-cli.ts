@@ -9,6 +9,7 @@ import { withStatsSyncLock } from "@oh-my-pi/omp-stats/aggregator";
 import { isCompressScratchPath } from "@oh-my-pi/omp-stats/parser";
 import {
 	errorMessage,
+	type FileLockHandle,
 	formatBytes,
 	getAgentDir,
 	getBlobsDir,
@@ -17,14 +18,18 @@ import {
 	getHistoryDbPath,
 	getModelDbPath,
 	getReportsDir,
+	getSessionOwnersDir,
 	getSessionsDir,
 	getStatsDbPath,
 	getTerminalSessionsDir,
+	getTestTempDir,
 	hashPath,
+	isBunTestRuntime,
 	isPidAlive,
 	normalizePathForComparison,
 	pathExists,
 	readLines,
+	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
@@ -2261,7 +2266,7 @@ async function tryAcquireSessionTreeLeases(
 	transcript: string,
 	files: string[],
 	profile: string,
-): Promise<{ leases: LeaseHandle[]; transcripts: Set<string> } | null> {
+): Promise<{ leases: LeaseHandle[]; transcripts: Set<string>; sessionIds: Set<string> } | null> {
 	const leases: LeaseHandle[] = [];
 	const leasedIds = new Set<string>();
 	const transcripts = new Set<string>([transcript]);
@@ -2284,7 +2289,59 @@ async function tryAcquireSessionTreeLeases(
 		}
 		leases.push(lease);
 	}
-	return { leases, transcripts };
+	return { leases, transcripts, sessionIds: leasedIds };
+}
+
+const TEST_LEGACY_SESSION_OWNERS_DIR_ENV = "PI_TEST_SESSION_OWNERS_DIR";
+
+function legacySessionOwnersDir(): string {
+	const exported = process.env[TEST_LEGACY_SESSION_OWNERS_DIR_ENV];
+	if (exported) return exported;
+	if (isBunTestRuntime()) return getTestTempDir("omp-test-session-owners");
+	return getSessionOwnersDir();
+}
+
+/**
+ * Legacy OS file-lock path held by pre-upgrade omp processes (before daemon-backed
+ * session leases). Matches `sessionLeasePath` from pre-upgrade `session-storage.ts`.
+ */
+export async function legacySessionLeasePath(sessionId: string): Promise<string> {
+	const name = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId)
+		? sessionId
+		: `h-${Bun.hash.wyhash(sessionId).toString(16).padStart(16, "0")}`;
+	const dir = legacySessionOwnersDir();
+	if (process.platform !== "win32") {
+		await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+		const st = await fs.lstat(dir);
+		const uid = process.getuid?.();
+		if (!st.isDirectory() || (uid !== undefined && st.uid !== uid) || (st.mode & 0o077) !== 0) {
+			throw new Error(`Session ownership lease directory ${dir} is not a private directory owned by this user`);
+		}
+	}
+	return path.join(dir, name);
+}
+
+/**
+ * Acquire and hold legacy OS session file locks for every session id in the tree.
+ * Returns `null` (releasing any acquired so far) if a pre-upgrade process holds a lock
+ * or the lock directory cannot be probed safely.
+ */
+async function tryAcquireLegacySessionLocks(sessionIds: ReadonlySet<string>): Promise<FileLockHandle[] | null> {
+	const locks: FileLockHandle[] = [];
+	for (const sessionId of sessionIds) {
+		let lock: FileLockHandle | null;
+		try {
+			lock = tryAcquireFileLock(await legacySessionLeasePath(sessionId));
+		} catch {
+			lock = null;
+		}
+		if (lock === null) {
+			for (const held of locks) held.release();
+			return null;
+		}
+		locks.push(lock);
+	}
+	return locks;
 }
 
 /**
@@ -2494,7 +2551,8 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 		if (options.onlySessions) result.errors.push(`${log}: listed in --only-sessions but skipped (${reason})`);
 	};
 	for (const transcript of options.track.each("Scanning model-call logs", transcripts)) {
-		let tree: { leases: LeaseHandle[]; transcripts: Set<string> } | null = null;
+		let tree: { leases: LeaseHandle[]; transcripts: Set<string>; sessionIds: Set<string> } | null = null;
+		let legacyLocks: FileLockHandle[] | null = null;
 		try {
 			const files = await collectSessionFiles(transcript);
 			const present = new Set(files);
@@ -2522,6 +2580,14 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				result.skippedLive += quiet.length;
 				for (const { log } of quiet)
 					reportListedSkip(log, "session ownership could not be verified (daemon offline)");
+				continue;
+			}
+			// Pre-upgrade omp processes hold OS file locks rather than daemon leases;
+			// acquire and hold those locks too so a still-running older process is respected.
+			legacyLocks = await tryAcquireLegacySessionLocks(tree.sessionIds);
+			if (legacyLocks === null) {
+				result.skippedLive += quiet.length;
+				for (const { log } of quiet) reportListedSkip(log, "pre-upgrade session lock is held");
 				continue;
 			}
 			for (const { transcript: owner, log } of quiet) {
@@ -2578,6 +2644,7 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 			result.errors.push(`${transcript}: ${errorMessage(error)}`);
 		} finally {
 			// Held through the rewrite so no omp process resumes the session mid-swap.
+			for (const held of legacyLocks ?? []) held.release();
 			for (const held of tree?.leases ?? []) held.release();
 		}
 	}

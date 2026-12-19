@@ -10,7 +10,13 @@ import {
 	GC_AUTO_COMPRESS_LOG,
 	scheduleGcAutoCompress,
 } from "@oh-my-pi/pi-coding-agent/cli/gc-auto-compress";
-import { type GcCommandFlags, GcOptionError, type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
+import {
+	type GcCommandFlags,
+	GcOptionError,
+	type GcResult,
+	legacySessionLeasePath,
+	runGcCommand,
+} from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -33,6 +39,7 @@ import {
 	hashPath,
 	setAgentDir,
 	setProjectDir,
+	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 import { IsolatedDaemon } from "./fixtures/daemon-harness";
@@ -2282,6 +2289,50 @@ describe("runGcCommand model-call backfill", () => {
 
 		expect(await Bun.file(log).bytes()).toEqual(before);
 		expect(await fs.exists(inside)).toBe(false);
+	});
+
+	test("--model-calls skips idle logs when a pre-upgrade OS session file lock is held despite a verified daemon lease", async () => {
+		const sessionId = Bun.randomUUIDv7();
+		const prompt = "You are omp. Follow the rules. ".repeat(60);
+		const rows = [1, 2, 3].map(turn =>
+			JSON.stringify({ version: 2, key: `k${turn}`, context: { systemPrompt: [prompt], turn } }),
+		);
+		const transcript = await writeSession(sessionId, "complete");
+		const log = modelCallRecordsPath(transcript)!;
+		await Bun.write(log, `${rows.join("\n")}\n`);
+		await agePath(log);
+		const before = await Bun.file(log).bytes();
+
+		const legacyLock = tryAcquireFileLock(await legacySessionLeasePath(sessionId));
+		expect(legacyLock).not.toBeNull();
+		try {
+			const applied = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+			expect(applied.modelCalls).toMatchObject({
+				scanned: 1,
+				logs: 0,
+				wouldConvert: 0,
+				converted: 0,
+				skippedLive: 1,
+				errors: [],
+			});
+			expect(await Bun.file(log).bytes()).toEqual(before);
+			expect(await fs.exists(modelCallPiecesPath(log))).toBe(false);
+
+			const list = path.join(root, "sessions.txt");
+			await Bun.write(list, `${transcript}\n`);
+			const listed = await runGcCommand({
+				flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+			});
+
+			expect(listed.modelCalls).toMatchObject({ scanned: 1, logs: 0, converted: 0, skippedLive: 1 });
+			expect(listed.modelCalls?.errors).toEqual([
+				`${log}: listed in --only-sessions but skipped (pre-upgrade session lock is held)`,
+			]);
+			expect(await Bun.file(log).bytes()).toEqual(before);
+		} finally {
+			legacyLock?.release();
+		}
 	});
 });
 
