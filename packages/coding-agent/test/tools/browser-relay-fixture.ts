@@ -4,6 +4,7 @@ import {
 	unpackedExtensionId,
 	writeRelayExtension,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
+import { installRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
 import { writeRelayNativeHost } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-host-manifest";
 import { NATIVE_HOST } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
@@ -17,9 +18,17 @@ export interface FixtureRelayExtension {
 }
 
 /** A real unpacked extension and stdio host, paired only with one another. `root` belongs to the test. */
-export async function prepareRelayExtension(root: string, port: number): Promise<FixtureRelayExtension> {
+export async function prepareRelayExtension(
+	root: string,
+	port: number,
+	options?: { installRegistryFile?: string },
+): Promise<FixtureRelayExtension> {
 	const dir = path.join(root, "extension");
-	await writeRelayExtension(dir, VERSION);
+	if (options?.installRegistryFile) {
+		await installRelayExtension(dir, { registryFile: options.installRegistryFile, relayUrl: null });
+	} else {
+		await writeRelayExtension(dir, VERSION);
+	}
 	const id = await unpackedExtensionId(dir);
 	if (!id) throw new Error("Missing relay extension directory");
 	const [manifest] = await writeRelayNativeHost([id], {
