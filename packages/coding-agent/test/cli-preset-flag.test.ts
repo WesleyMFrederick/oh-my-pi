@@ -11,6 +11,7 @@ async function launch(args: string[]): Promise<{ exitCode: number; stderr: strin
 	using dir = TempDir.createSync("omp-preset-flag-");
 	return await runBun([cliEntry, "--no-session", ...args], dir.path(), {
 		...process.env,
+		OMP_PROFILE: "",
 		PI_CODING_AGENT_DIR: dir.join("agent"),
 		PI_TEST_RUNTIME: "1",
 	});
