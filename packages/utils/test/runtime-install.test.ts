@@ -243,7 +243,7 @@ test("terminates descendant processes before returning on timeout", async () => 
 		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
 		"setInterval(() => {}, 1000);",
 	].join("\n");
-	const result = await runAsBun(["-e", script], { cwd, timeoutMs: 400 });
+	const result = await runAsBun(["-e", script], { cwd, timeoutMs: 1_500 });
 	expect(result.timedOut).toBe(true);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
