@@ -169,6 +169,8 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 }
 
 export interface LeaseHandle {
+	/** True when the daemon verified and granted this claim across processes (false on offline fallback). */
+	readonly verified: boolean;
 	assertHeld(): void;
 	release(): void;
 }
@@ -295,6 +297,9 @@ export function claimLease(
 	const claim = held;
 	let released = false;
 	return {
+		get verified() {
+			return claim.client !== undefined && !claim.client.lost;
+		},
 		assertHeld: () => {
 			recoverLost(claim);
 			assertProfile(profile);

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -35,6 +35,7 @@ import {
 	setProjectDir,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 let root: string;
@@ -1767,6 +1768,17 @@ describe("runGcCommand session compression", () => {
 });
 
 describe("runGcCommand model-call backfill", () => {
+	let daemon: IsolatedDaemon | undefined;
+
+	beforeAll(async () => {
+		daemon = await IsolatedDaemon.running();
+	});
+
+	afterAll(async () => {
+		await daemon?.dispose();
+		daemon = undefined;
+	});
+
 	test("--model-calls rewrites idle logs only with --apply and skips recently written ones", async () => {
 		const prompt = "You are omp. Follow the rules. ".repeat(60);
 		const rows = [1, 2, 3].map(turn =>
@@ -2270,6 +2282,45 @@ describe("runGcCommand model-call backfill", () => {
 
 		expect(await Bun.file(log).bytes()).toEqual(before);
 		expect(await fs.exists(inside)).toBe(false);
+	});
+});
+
+describe("runGcCommand model-call backfill without a daemon", () => {
+	test("--model-calls skips idle logs when the daemon is offline and cross-process ownership cannot be verified", async () => {
+		const prompt = "You are omp. Follow the rules. ".repeat(60);
+		const rows = [1, 2, 3].map(turn =>
+			JSON.stringify({ version: 2, key: `k${turn}`, context: { systemPrompt: [prompt], turn } }),
+		);
+		const transcript = await writeSession(Bun.randomUUIDv7(), "complete");
+		const log = modelCallRecordsPath(transcript)!;
+		await Bun.write(log, `${rows.join("\n")}\n`);
+		await agePath(log);
+		const before = await Bun.file(log).bytes();
+
+		const applied = await runGcCommand({ flags: { agentDir: root, modelCalls: true, apply: true } });
+
+		expect(applied.modelCalls).toMatchObject({
+			scanned: 1,
+			logs: 0,
+			wouldConvert: 0,
+			converted: 0,
+			skippedLive: 1,
+			errors: [],
+		});
+		expect(await Bun.file(log).bytes()).toEqual(before);
+		expect(await fs.exists(modelCallPiecesPath(log))).toBe(false);
+
+		const list = path.join(root, "sessions.txt");
+		await Bun.write(list, `${transcript}\n`);
+		const listed = await runGcCommand({
+			flags: { agentDir: root, modelCalls: true, apply: true, onlySessions: list },
+		});
+
+		expect(listed.modelCalls).toMatchObject({ scanned: 1, logs: 0, converted: 0, skippedLive: 1 });
+		expect(listed.modelCalls?.errors).toEqual([
+			`${log}: listed in --only-sessions but skipped (session ownership could not be verified (daemon offline))`,
+		]);
+		expect(await Bun.file(log).bytes()).toEqual(before);
 	});
 });
 

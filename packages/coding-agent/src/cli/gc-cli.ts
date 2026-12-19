@@ -2516,6 +2516,14 @@ async function runModelCallsGc(options: ResolvedGcOptions, archiveRoot: string):
 				for (const { log } of quiet) reportListedSkip(log, "session is live");
 				continue;
 			}
+			// Model-call backfill rewrites logs in place; an offline/process-local lease
+			// cannot rule out another running process owning a session in this tree.
+			if (tree.leases.length > 0 && !tree.leases.every(lease => lease.verified)) {
+				result.skippedLive += quiet.length;
+				for (const { log } of quiet)
+					reportListedSkip(log, "session ownership could not be verified (daemon offline)");
+				continue;
+			}
 			for (const { transcript: owner, log } of quiet) {
 				// The root transcript joins the tree by position, not header; a headerless .jsonl owns no log.
 				if (!tree.transcripts.has(owner)) {
