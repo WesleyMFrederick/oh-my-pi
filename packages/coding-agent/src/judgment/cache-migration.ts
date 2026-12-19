@@ -76,12 +76,52 @@ function drainBatch(db: Database): boolean {
 				.get(usage)
 		)
 			throw new Error("legacy judgment usage references a missing answer");
-		const copied = db
-			.query(`INSERT INTO judgment_usage(state,results,provider,model,input_tokens,output_tokens,price,created_at)
- SELECT s.id,(SELECT json_group_array(m.answer ORDER BY r.key) FROM json_each(u.results) r JOIN judgment_legacy_answer m ON m.legacy=r.value),
- u.provider,u.model,u.input_tokens,u.output_tokens,u.price,u.created_at FROM usage u JOIN judgment_state s ON s.hash=unhex(u.state) WHERE u.id<=?`)
-			.run(usage);
-		if (db.query("DELETE FROM usage WHERE id<=?").run(usage).changes !== copied.changes)
+		// Translate result arrays in JS inside the transaction so element order is preserved
+		// on SQLite < 3.44 (macOS system SQLite lacks aggregate ORDER BY).
+		const legacyRows = db
+			.query<
+				{
+					stateId: number;
+					results: string;
+					provider: string;
+					model: string;
+					input_tokens: number;
+					output_tokens: number;
+					price: number;
+					created_at: number;
+				},
+				[number]
+			>(
+				`SELECT s.id AS stateId,u.results,u.provider,u.model,u.input_tokens,u.output_tokens,u.price,u.created_at
+ FROM usage u JOIN judgment_state s ON s.hash=unhex(u.state) WHERE u.id<=?`,
+			)
+			.all(usage);
+		const lookupAnswer = db.query<{ answer: number }, [number]>(
+			"SELECT answer FROM judgment_legacy_answer WHERE legacy=?",
+		);
+		const insertUsage = db.query(
+			`INSERT INTO judgment_usage(state,results,provider,model,input_tokens,output_tokens,price,created_at)
+ VALUES(?,?,?,?,?,?,?,?)`,
+		);
+		for (const row of legacyRows) {
+			const parsed = JSON.parse(row.results) as number[];
+			const translated = parsed.map(legacy => {
+				const mapped = lookupAnswer.get(legacy);
+				if (!mapped) throw new Error("legacy judgment usage references a missing answer");
+				return mapped.answer;
+			});
+			insertUsage.run(
+				row.stateId,
+				JSON.stringify(translated),
+				row.provider,
+				row.model,
+				row.input_tokens,
+				row.output_tokens,
+				row.price,
+				row.created_at,
+			);
+		}
+		if (db.query("DELETE FROM usage WHERE id<=?").run(usage).changes !== legacyRows.length)
 			throw new Error("legacy judgment usage has a missing state");
 		return true;
 	}

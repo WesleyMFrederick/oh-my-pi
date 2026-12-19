@@ -1144,11 +1144,18 @@ describe("ChainJudge", () => {
 
 			cache.close();
 			using db = new Database(dbPath, { readonly: true });
-			const rows = db
-				.query<{ names: string; price: number }, []>(
-					"SELECT (SELECT group_concat(q.name ORDER BY r.key) FROM json_each(u.results) r JOIN judgment_answer a ON a.id=r.value JOIN judgment_question q ON q.id=a.question) AS names, u.price FROM judgment_usage u ORDER BY u.id",
+			const rawRows = db
+				.query<{ id: number; name: string; price: number }, []>(
+					"SELECT u.id, q.name, u.price FROM judgment_usage u JOIN json_each(u.results) r JOIN judgment_answer a ON a.id=r.value JOIN judgment_question q ON q.id=a.question ORDER BY u.id, r.key",
 				)
 				.all();
+			const grouped = new Map<number, { names: string[]; price: number }>();
+			for (const row of rawRows) {
+				const entry = grouped.get(row.id) ?? { names: [], price: row.price };
+				entry.names.push(row.name);
+				grouped.set(row.id, entry);
+			}
+			const rows = Array.from(grouped.values(), ({ names, price }) => ({ names: names.join(","), price }));
 			expect(rows).toEqual([
 				{ names: "a,b", price: 0.02 },
 				{ names: "c", price: 0.01 },

@@ -59,13 +59,42 @@ CREATE TEMP TABLE find_answer(id INTEGER PRIMARY KEY, target INTEGER NOT NULL)`)
 		if (moved !== selected) {
 			// An existing answer wins. Translate the duplicate's billed references before deleting it:
 			// if the duplicate was the last row, SQLite may allocate the same ID to a future answer.
-			db.run(`WITH duplicates AS MATERIALIZED (
- SELECT a.id,a.state,w.id AS winner FROM find_answer f CROSS JOIN judgment_answer a ON a.id=f.id AND a.question<>f.target
- CROSS JOIN judgment_answer w ON (w.state,w.model,w.question)=(a.state,a.model,f.target))
- UPDATE judgment_usage AS u SET results=(SELECT json_group_array(coalesce(d.winner,r.value) ORDER BY r.key)
- FROM json_each(u.results) r LEFT JOIN duplicates d ON d.id=r.value)
- WHERE u.state IN (SELECT state FROM duplicates) AND EXISTS (SELECT 1 FROM json_each(u.results) r JOIN duplicates d ON d.id=r.value);
- DELETE FROM judgment_answer WHERE id IN (SELECT f.id FROM find_answer f CROSS JOIN judgment_answer a ON a.id=f.id WHERE a.question<>f.target)`);
+			// Aggregate translated result arrays in JS inside the transaction so element order is
+			// preserved on SQLite < 3.44 (macOS system SQLite lacks aggregate ORDER BY).
+			const duplicates = db
+				.query<{ id: number; state: number; winner: number }, []>(
+					`SELECT a.id,a.state,w.id AS winner FROM find_answer f CROSS JOIN judgment_answer a ON a.id=f.id AND a.question<>f.target
+ CROSS JOIN judgment_answer w ON (w.state,w.model,w.question)=(a.state,a.model,f.target)`,
+				)
+				.all();
+			if (duplicates.length > 0) {
+				const winnerById = new Map<number, number>();
+				const states = new Set<number>();
+				for (const d of duplicates) {
+					winnerById.set(d.id, d.winner);
+					states.add(d.state);
+				}
+				const selectUsage = db.query<{ id: number; results: string }, [number]>(
+					"SELECT id,results FROM judgment_usage WHERE state=?",
+				);
+				const updateUsage = db.query<unknown, [string, number]>("UPDATE judgment_usage SET results=? WHERE id=?");
+				for (const state of states) {
+					for (const row of selectUsage.all(state)) {
+						const parsed = JSON.parse(row.results) as number[];
+						let changed = false;
+						const translated = parsed.map(id => {
+							const winner = winnerById.get(id);
+							if (winner === undefined) return id;
+							changed = true;
+							return winner;
+						});
+						if (changed) updateUsage.run(JSON.stringify(translated), row.id);
+					}
+				}
+			}
+			db.run(
+				`DELETE FROM judgment_answer WHERE id IN (SELECT f.id FROM find_answer f CROSS JOIN judgment_answer a ON a.id=f.id WHERE a.question<>f.target)`,
+			);
 		}
 		return selected;
 	});
