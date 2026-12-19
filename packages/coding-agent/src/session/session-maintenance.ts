@@ -3607,9 +3607,26 @@ export class SessionMaintenance {
 		if (!pending) return hadSwitch;
 		this.#coldCompactionSuppressed = {
 			sessionId: this.#host.sessionManager.getSessionId(),
-			leafId: this.#host.sessionManager.getLeafId(),
+			leafId: this.#effectiveColdCompactionLeafId(),
 		};
 		return true;
+	}
+
+	/** Leaf id ignoring trailing fork submission-journal entries appended between cancellation and pre-prompt maintenance. */
+	#effectiveColdCompactionLeafId(): string | null {
+		let leafId = this.#host.sessionManager.getLeafId();
+		while (leafId) {
+			const entry = this.#host.sessionManager.getEntry(leafId);
+			if (
+				entry?.type === "custom" &&
+				(entry.customType === "omp:prompt-submission" || entry.customType === "omp:user-submission")
+			) {
+				leafId = entry.parentId;
+				continue;
+			}
+			break;
+		}
+		return leafId;
 	}
 
 	/** Whether an unsubmitted model switch currently owes a prefix-free compaction pass. */
@@ -3627,7 +3644,7 @@ export class SessionMaintenance {
 		if (!suppressed) return false;
 		if (
 			suppressed.sessionId !== this.#host.sessionManager.getSessionId() ||
-			suppressed.leafId !== this.#host.sessionManager.getLeafId()
+			suppressed.leafId !== this.#effectiveColdCompactionLeafId()
 		) {
 			this.#coldCompactionSuppressed = undefined;
 			return false;
