@@ -7,6 +7,16 @@
 - iTerm2 Bell notifications now send an OSC 9 text banner terminated with `ESC \`, followed by one separate BEL for the profile's selected sound, in a single write. tmux wraps only the OSC; Zellij receives one BEL. OSC 9 title/body/string controls are sanitized, existing suppression and multiplexer routing remain in place, and no iTerm settings are changed.
 
 ## [19.0.0] - 2026-11-18
+## [19.8.5] - 2026-12-20
+
+### Changed
+
+- Updated the working spinner to a three-dot snake around the full Braille cell, so it is vertically centered instead of sitting high.
+
+### Fixed
+
+- Fixed fullscreen wheel scrolling stopping after the terminal pane lost focus in multiplexers that still deliver the wheel to unfocused panes, such as Herdr ([#23494](https://github.com/can1357/oh-my-pi/issues/23494)).
+
 ## [19.8.3] - 2026-12-19
 
 ### Breaking Changes

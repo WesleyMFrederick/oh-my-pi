@@ -161,6 +161,7 @@ const RULES: readonly Rule[] = [
 		matches: f => f.status !== undefined && f.status >= 500 && f.status <= 599,
 	},
 	{ origin: "provider", kind: "capacity", matches: f => /\bcapacity\b/i.test(f.text) },
+	{ origin: "provider", kind: "gateway_stream_truncated", matches: f => f.code === "upstream_stream_truncated" },
 	{ origin: "unknown", kind: "idle_timeout", matches: f => /idle.timeout|timed out.*idle/i.test(f.text) },
 	{ origin: "unknown", kind: "socket_closed", matches: f => /socket.*clos|connection.*clos/i.test(f.text) },
 	{ origin: "unknown", kind: "connection_error", matches: f => /connection|network/i.test(f.text) },
