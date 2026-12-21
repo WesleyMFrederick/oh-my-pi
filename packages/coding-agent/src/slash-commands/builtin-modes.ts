@@ -483,11 +483,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "[rough objective]",
 		allowArgs: true,
 		hostFeature: "goal",
-		// The host exposes the goal tool; the kickoff then runs as the prompt, as `/ratchet` does.
+		// The host exposes the goal tool; the kickoff then runs as a hidden prompt, as it does in the TUI.
 		handle: async (command, runtime) => {
 			if (!runtime.startGuidedGoal) return usage("Goal mode is not available in this mode.", runtime);
 			try {
-				return { prompt: await runtime.startGuidedGoal(command.args) };
+				return { prompt: await runtime.startGuidedGoal(command.args), synthetic: true };
 			} catch (error) {
 				return usage(errorMessage(error), runtime);
 			}

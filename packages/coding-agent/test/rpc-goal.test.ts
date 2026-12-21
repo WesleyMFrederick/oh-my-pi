@@ -561,15 +561,19 @@ describe("RPC goal command", () => {
 		expect(await continuationCount(rpc)).toBe(1);
 	}, 30_000);
 
-	test("/guided-goal sends the interview kickoff and exposes the goal tool without creating a goal", async () => {
+	// Failure guarded: the dispatcher dropping `synthetic`, so a host such as Paseo shows the kickoff as a typed user message.
+	test("/guided-goal sends the interview kickoff as a hidden message and exposes the goal tool without creating a goal", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
 		await untilSettled(rpc, "/guided-goal kickoff", () => rpc.prompt("/guided-goal tighten tests"));
 		const state = await rpc.getState();
 		expect(state.goal).toBeNull();
 		expect(toolsOf(state)).toContain("goal");
-		const [kickoff] = await userTexts(rpc);
-		expect(kickoff).toContain("<rough-goal>");
-		expect(kickoff).toContain("tighten tests");
+		expect(await userTexts(rpc)).toEqual([]);
+		const kickoff = (await rpc.getMessages()).find(message => message.role === "developer");
+		expect(kickoff).toMatchObject({ role: "developer", synthetic: true });
+		const kickoffText = JSON.stringify(kickoff?.content);
+		expect(kickoffText).toContain("<rough-goal>");
+		expect(kickoffText).toContain("tighten tests");
 
 		// The tool belongs to the interview's session.
 		await rpc.newSession();

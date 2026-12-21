@@ -2373,6 +2373,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			let images = command.images;
 			// The slash invocation a builtin rewrote into its prompt; queued-message matching keeps using it.
 			let typedText: string | undefined;
+			// A builtin's prompt that is the agent's own kickoff (`/guided-goal`), not the user's message.
+			let synthetic = false;
 			// Set when `/goal` holds goal continuation back for the first turn this prompt carries; released once
 			// that prompt is admitted or fails, or when no prompt follows.
 			let releaseGoalFirstTurn: (() => void) | undefined;
@@ -2511,6 +2513,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							}
 							typedText = text;
 							text = builtinResult.prompt;
+							synthetic = builtinResult.synthetic === true;
 						}
 					} finally {
 						releaseSettle();
@@ -2535,6 +2538,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							session.prompt(text, {
 								images,
 								typedText,
+								...(synthetic ? { synthetic: true } : {}),
 								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 								onPromptAdmitted,
 								onPromptReachedAgent,

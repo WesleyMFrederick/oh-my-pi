@@ -53,11 +53,12 @@ export interface ParsedSlashCommand {
 /**
  * Result returned by a slash-command handler: `undefined` (or a plain `return`) and
  * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input.
+ * `synthetic` sends that prompt as a hidden agent-attributed message instead of a typed user one.
  */
 export type SlashCommandResult =
 	| undefined
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string };
+	| { prompt: string; synthetic?: boolean };
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
 export interface SlashCommandRuntime {
@@ -170,4 +171,4 @@ export type SlashCommandHostFeature = "plan" | "loop" | "goal";
 export type AcpBuiltinSlashCommandResult =
 	| false
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string };
+	| { prompt: string; synthetic?: boolean };
