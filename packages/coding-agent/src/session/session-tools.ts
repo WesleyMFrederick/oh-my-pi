@@ -117,6 +117,7 @@ import {
 	cfgSkillful,
 	systemPromptTemplatePatterns,
 } from "./settings";
+import type { ModelInstruction } from "./model-instructions";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
@@ -262,6 +263,8 @@ interface SessionToolsOptions {
 	 */
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** `model-instructions/*.md` text the prompt carries while `model` is active. */
+	modelInstructions?: (model: Model) => readonly ModelInstruction[];
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/**
 	 * Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`)
@@ -770,6 +773,7 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
+	readonly #modelInstructions: SessionToolsOptions["modelInstructions"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
 	 * Session-lifetime factory shared by every custom-tool wrapper. Defining it
@@ -843,6 +847,7 @@ export class SessionTools {
 		this.#ensureGoalRegistered = options.ensureGoalRegistered;
 		this.#reconcileSettingsGatedTools = options.reconcileSettingsGatedTools;
 		this.#rebuildSystemPrompt = options.rebuildSystemPrompt;
+		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
@@ -1200,7 +1205,9 @@ export class SessionTools {
 		const template = matchModelPattern(systemPromptTemplatePatterns.get(settings), id) ?? "";
 		const shown = cfgIncludeModelInPrompt.get(settings) ? id : "";
 		const inline = shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(settings), model.id, model.provider);
-		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}`;
+		// JSON keeps instruction text from colliding with the separator.
+		const instructions = JSON.stringify(this.#modelInstructions?.(model) ?? []);
+		return `${shown}|${resolveDelegationBias(model)}|${inline}|${template}|${instructions}`;
 	}
 
 	/** The bounded mounted-MCP projection the route guidance renders: labels, command names, omission flag. */

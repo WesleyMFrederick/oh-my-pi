@@ -1746,7 +1746,7 @@ describe("AgentSession retry fallback", () => {
 		await recovered;
 
 		expect(advisor.requested).toEqual([SONNET, FLASH]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(FLASH);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(FLASH);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(ADVISOR_HIGH, FLASH, "advisor", "daily usage quota has been exhausted"),
 		]);
@@ -1765,7 +1765,7 @@ describe("AgentSession retry fallback", () => {
 			{ signal: expect.any(AbortSignal) },
 		);
 		expect(advisor.requested).toEqual([SONNET, FLASH, SONNET]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(SONNET);
 	});
 
 	it("returns an advisor to its primary at the next turn of a review once the cooldown ends", async () => {
@@ -1853,7 +1853,7 @@ describe("AgentSession retry fallback", () => {
 			await recovered;
 
 			expect(advisor.requested).toEqual([sel(primary), sel(compatible)]);
-			expect(advisorAgent.state.model.api).toBe(compatible.api);
+			expect(advisorAgent.requireModel().api).toBe(compatible.api);
 			expectSingleNativeReplay(advisorAgent, advisor.contexts.at(-1)!);
 		},
 	);
@@ -1880,7 +1880,7 @@ describe("AgentSession retry fallback", () => {
 
 			const restored = compatible ? primary : fallback;
 			expect(advisor.requested).toEqual([sel(primary), sel(fallback), sel(restored)]);
-			expect(advisorAgent.state.model.id).toBe(restored.id);
+			expect(advisorAgent.requireModel().id).toBe(restored.id);
 			expectSingleNativeReplay(advisorAgent, advisor.contexts.at(-1)!);
 		},
 	);
@@ -2001,7 +2001,7 @@ describe("AgentSession retry fallback", () => {
 				await turn(session, "Review again after the advisor cooldown");
 				await withTimeout(restored.promise, 2_000, "advisor did not restore its original model");
 				expect(advisor.requested).toEqual([SONNET, FLASH, SONNET]);
-				expect(session.getAdvisorAgent()?.state.model.id).toBe(bundled(SONNET).id);
+				expect(session.getAdvisorAgent()?.requireModel().id).toBe(bundled(SONNET).id);
 				expect(session.model?.id).toBe(mainModel.id);
 			}
 		});
@@ -2025,7 +2025,7 @@ describe("AgentSession retry fallback", () => {
 		await settled;
 
 		expect(advisor.requested).toEqual([SONNET]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(SONNET);
 	});
 
 	it("surfaces an advisor socket error when its retry hint exceeds the delay cap", async () => {
@@ -2068,7 +2068,7 @@ describe("AgentSession retry fallback", () => {
 		await secondRequest.promise;
 
 		expect(advisor.requested).toEqual([SONNET, SONNET]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(SONNET);
 	});
 
 	it("pauses an advisor on a usage limit instead of switching under retry.fallbackOn except-usage-limit", async () => {
@@ -2086,7 +2086,7 @@ describe("AgentSession retry fallback", () => {
 
 		expect(advisor.requested).not.toContain(FLASH);
 		expect(advisor.requested[0]).toBe(SONNET);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(SONNET);
 		expect(session.getAdvisorStatusOverview().advisors[0]).toMatchObject({
 			status: "quota_exhausted",
 			yielded: true,
@@ -2253,7 +2253,7 @@ describe("AgentSession retry fallback", () => {
 		await recovered;
 
 		expect(advisor.requested).toEqual([SONNET, FLASH, GPT4O]);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(GPT4O);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(GPT4O);
 		expect(events("retry_fallback_applied")).toEqual([
 			applied(ADVISOR_HIGH, FLASH, "advisor", OVERLOADED_503),
 			applied(`${FLASH}:high`, GPT4O, "advisor", OVERLOADED_503),
@@ -2288,7 +2288,7 @@ describe("AgentSession retry fallback", () => {
 		await Bun.sleep(0);
 
 		expect(credentialSignal?.aborted).toBe(true);
-		expect(sel(session.getAdvisorAgent()!.state.model)).toBe(SONNET);
+		expect(sel(session.getAdvisorAgent()!.requireModel())).toBe(SONNET);
 	});
 
 	it.each<{

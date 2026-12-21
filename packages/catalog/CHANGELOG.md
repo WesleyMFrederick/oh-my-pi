@@ -11,6 +11,16 @@
 - Fixed `antigravity-cli` offering Claude Opus 5.5, Claude Sonnet 5.5 and GPT-OSS 120B, which draw on a shared Antigravity quota that returns `RESOURCE_EXHAUSTED` (429) and drops turns; the provider now lists Gemini models only, and a regeneration no longer restores the removed rows from the previous snapshot.
 - Fixed a cold model cache blocking the process for 1 s or more while every provider catalog was persisted, which delayed signal handlers and browser cleanup on exit.
 - Fixed an upgrade (a new version or changed model rules) dropping discovered models (such as Codex models missing from the bundled catalog) on an offline start or a failed model-list refresh; the model list saved by the previous version now stands in until the next successful refresh.
+### Added
+
+- Added Sarvam Token Factory as a built-in provider with Sarvam 105B and seven serverless open-weight chat models. Sign in with `/login sarvam` or set `SARVAM_API_KEY` ([#22986](https://github.com/can1357/oh-my-pi/pull/22986) by [@vikashmaddi-sarvam](https://github.com/vikashmaddi-sarvam)).
+- Added Claude Opus 5.6 and Sonnet 5.6 for users with an Anthropic API key, Anthropic OAuth, or a Stencil Cloud pass.
+
+### Fixed
+
+- Fixed HTTP 400 errors in Mistral 5 Nano and Flash side requests when reasoning effort was set ([#23711](https://github.com/can1357/oh-my-pi/issues/23711)).
+- Fixed the OpenCode Console (Zen) and OpenCode Go chat model lists so they no longer offer non-chat models that fail on first use ([#23523](https://github.com/can1357/oh-my-pi/issues/23523)).
+
 ## [19.8.6] - 2026-12-20
 
 ### Fixed
