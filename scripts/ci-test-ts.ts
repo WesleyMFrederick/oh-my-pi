@@ -673,7 +673,6 @@ async function selectedLocalTsCommands(files: string[]): Promise<TestCommand[]> 
 	const plannedPackages = [
 		...fastWorkspacePackages,
 		...nativeAndIntegrationPackages,
-		...localOnlyWorkspacePackages,
 		codingAgentCwd,
 	];
 	const otherPackages = [
@@ -695,7 +694,6 @@ async function selectedLocalTsCommands(files: string[]): Promise<TestCommand[]> 
 		...fastWorkspacePackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 8)),
 		...nativeAndIntegrationPackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 4)),
 		...(files.includes(projectToolTestFile) ? [projectToolTestCommand] : []),
-		...localOnlyWorkspacePackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 4)),
 		...otherPackages.flatMap(pkg => selectedWorkspaceTestCommands(files, pkg, 4)),
 		...(await commandsForMode("coding-agent-heavy")),
 	];
