@@ -1738,6 +1738,7 @@ export class InputController {
 				}
 				return;
 			}
+			journalSubmission();
 
 			// Focused subagent session: the editor is a plain chat box for it.
 			// Everything below (slash/bash/python, loop,
