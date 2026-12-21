@@ -670,11 +670,7 @@ async function commandsForMode(mode: Mode): Promise<TestCommand[]> {
 // for their listed files, so a selected-files run never silently drops a
 // selected test; a listed file no command covers is an error.
 async function selectedLocalTsCommands(files: string[]): Promise<TestCommand[]> {
-	const plannedPackages = [
-		...fastWorkspacePackages,
-		...nativeAndIntegrationPackages,
-		codingAgentCwd,
-	];
+	const plannedPackages = [...fastWorkspacePackages, ...nativeAndIntegrationPackages, codingAgentCwd];
 	const otherPackages = [
 		...new Set(
 			files.flatMap(file => {
