@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as startupCache from "../src/modes/interactive/startup-cache";
@@ -137,12 +137,20 @@ describe("interactive mode status prediction", () => {
 describe("startup frame appearance", () => {
 	let dir: TempDir | undefined;
 	let cache: StartupCache | undefined;
+	let colorFgBg: string | undefined;
+
+	beforeEach(() => {
+		// The launching shell's COLORFGBG hint picks the first paint before the terminal reports its background.
+		colorFgBg = process.env.COLORFGBG;
+		delete process.env.COLORFGBG;
+	});
 
 	afterEach(async () => {
 		stopPendingStartupComposer();
 		vi.restoreAllMocks();
 		cache?.close();
 		dir?.removeSync();
+		if (colorFgBg !== undefined) process.env.COLORFGBG = colorFgBg;
 		initTheme();
 	});
 
