@@ -34,6 +34,7 @@
 - Reworded the eval commit instructions to avoid an Antigravity Gemini HTTP 429 triggered by the previous wording.
 - Kept Antigravity CLI Gemini tool descriptions in provider schemas by default to avoid HTTP 429 responses with the full inline inventory.
 - Fixed a session in a git worktree nested inside the same repository's main checkout loading that checkout's AGENTS.md/CLAUDE.md as a second copy of the project's context files; workspace files above the checkout still load.
+- Fixed eval `sh()` ignoring `os.chdir` (Python) and `process.chdir` (JS): a command now starts in the cell's current directory, as a child process would, instead of always in the session cwd. Before, a cell that changed into another worktree and ran `sh("git add -A && git commit && git push")` committed and pushed in the session's own checkout.
 ## [19.8.4] - 2026-12-19
 
 ### Changed

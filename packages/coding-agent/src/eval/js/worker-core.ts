@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import { ToolError } from "../../tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
@@ -422,6 +423,28 @@ export class WorkerCore {
 		}
 	}
 
+	/**
+	 * `sh()` runs where a child process of the cell would: the subprocess's real cwd, which
+	 * `process.chdir` in the cell moves. Only the subprocess (the one mode with `chdir`) owns
+	 * its cwd; a Worker thread's `process.cwd()` is the host's, so the host's session cwd applies.
+	 */
+	#withShellCwd(name: string, args: unknown): unknown {
+		if (name !== "__shell__" || this.#options.mode !== "isolated" || !this.#options.chdir || !isRecord(args)) {
+			return args;
+		}
+		// A deleted current directory falls back to the session cwd. Bun's `process.cwd()` may still
+		// return the cached path after deletion, even once a new directory sits there, so send it only
+		// when the path still names the directory the process is in (`.`).
+		try {
+			const cwd = process.cwd();
+			const named = fs.statSync(cwd, { throwIfNoEntry: false });
+			const actual = fs.statSync(".");
+			return named?.isDirectory() && named.dev === actual.dev && named.ino === actual.ino ? { ...args, cwd } : args;
+		} catch {
+			return args;
+		}
+	}
+
 	async #callTool(active: ActiveRun, name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
@@ -440,7 +463,13 @@ export class WorkerCore {
 		};
 		signal?.addEventListener("abort", cancel, { once: true });
 		try {
-			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
+			this.#transport.send({
+				type: "tool-call",
+				id,
+				runId: active.runId,
+				name,
+				args: this.#withShellCwd(name, args),
+			});
 		} catch (error) {
 			// Non-serializable args (DataCloneError from postMessage / IPC send).
 			// No reply will ever arrive; fail this call instead of stranding a
