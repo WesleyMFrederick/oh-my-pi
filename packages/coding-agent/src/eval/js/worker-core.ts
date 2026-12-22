@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import { ToolError } from "../../tools/tool-errors";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
@@ -431,10 +432,12 @@ export class WorkerCore {
 		if (name !== "__shell__" || this.#options.mode !== "isolated" || !this.#options.chdir || !isRecord(args)) {
 			return args;
 		}
+		// A deleted current directory falls back to the session cwd. Bun's `process.cwd()` may still
+		// return the cached path after deletion instead of throwing, so check it exists.
 		try {
-			return { ...args, cwd: process.cwd() };
+			const cwd = process.cwd();
+			return fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() ? { ...args, cwd } : args;
 		} catch {
-			// The current directory was deleted: the host runs the command in the session cwd.
 			return args;
 		}
 	}

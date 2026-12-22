@@ -59,6 +59,25 @@ const COMMIT_IN_A = {
 		].join("\n"),
 };
 
+// A cell runs sh() in a directory, then deletes it: the next sh() must run in the session cwd.
+const DELETED_CWD = {
+	js: (d: string) =>
+		[
+			`process.chdir(${JSON.stringify(d)});`,
+			"await sh('true');",
+			`require('node:fs').rmSync(${JSON.stringify(d)}, { recursive: true });`,
+			"print('RESULT ' + JSON.stringify({ cwd: (await sh('pwd -P')).trim() }));",
+		].join("\n"),
+	py: (d: string) =>
+		[
+			"import json, os, shutil",
+			`os.chdir(${JSON.stringify(d)})`,
+			"sh('true')",
+			`shutil.rmtree(${JSON.stringify(d)})`,
+			'print("RESULT " + json.dumps({"cwd": sh("pwd -P").strip()}))',
+		].join("\n"),
+};
+
 function git(cwd: string, ...args: string[]): string {
 	const result = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
 	if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
@@ -112,6 +131,25 @@ describe("eval sh helper", () => {
 				} finally {
 					await fs.rm(a, { recursive: true, force: true });
 				}
+			},
+		);
+
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: runs in the session cwd after the cell's directory was deleted`,
+			async () => {
+				// Given a cell that ran sh() in directory D
+				const d = path.join(sandbox.dir(), "gone");
+				await fs.mkdir(d);
+				// When D is deleted and the cell calls sh() again
+				const result = await new EvalTool(sandbox.session({})).execute("call", {
+					language,
+					code: DELETED_CWD[language](d),
+					timeout: 60,
+				});
+				const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+				// Then the command runs in the session cwd instead of failing
+				const line = text.split("\n").find(entry => entry.startsWith("RESULT "));
+				expect(line && JSON.parse(line.slice("RESULT ".length))).toEqual({ cwd: await fs.realpath(sandbox.dir()) });
 			},
 		);
 	}
