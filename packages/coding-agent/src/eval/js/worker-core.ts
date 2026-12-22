@@ -433,10 +433,13 @@ export class WorkerCore {
 			return args;
 		}
 		// A deleted current directory falls back to the session cwd. Bun's `process.cwd()` may still
-		// return the cached path after deletion instead of throwing, so check it exists.
+		// return the cached path after deletion, even once a new directory sits there, so send it only
+		// when the path still names the directory the process is in (`.`).
 		try {
 			const cwd = process.cwd();
-			return fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() ? { ...args, cwd } : args;
+			const named = fs.statSync(cwd, { throwIfNoEntry: false });
+			const actual = fs.statSync(".");
+			return named?.isDirectory() && named.dev === actual.dev && named.ino === actual.ino ? { ...args, cwd } : args;
 		} catch {
 			return args;
 		}

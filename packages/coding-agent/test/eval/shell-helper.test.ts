@@ -59,21 +59,24 @@ const COMMIT_IN_A = {
 		].join("\n"),
 };
 
-// A cell runs sh() in a directory, then deletes it: the next sh() must run in the session cwd.
+// A cell runs sh() in a directory, then deletes it (and optionally recreates the same path):
+// the next sh() must run in the session cwd. Windows locks a process's cwd, so these run on POSIX only.
 const DELETED_CWD = {
-	js: (d: string) =>
+	js: (d: string, recreate: boolean) =>
 		[
 			`process.chdir(${JSON.stringify(d)});`,
 			"await sh('true');",
 			`require('node:fs').rmSync(${JSON.stringify(d)}, { recursive: true });`,
+			recreate ? `require('node:fs').mkdirSync(${JSON.stringify(d)});` : "",
 			"print('RESULT ' + JSON.stringify({ cwd: (await sh('pwd -P')).trim() }));",
 		].join("\n"),
-	py: (d: string) =>
+	py: (d: string, recreate: boolean) =>
 		[
 			"import json, os, shutil",
 			`os.chdir(${JSON.stringify(d)})`,
 			"sh('true')",
 			`shutil.rmtree(${JSON.stringify(d)})`,
+			recreate ? `os.mkdir(${JSON.stringify(d)})` : "",
 			'print("RESULT " + json.dumps({"cwd": sh("pwd -P").strip()}))',
 		].join("\n"),
 };
@@ -134,23 +137,27 @@ describe("eval sh helper", () => {
 			},
 		);
 
-		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
-			`${language}: runs in the session cwd after the cell's directory was deleted`,
-			async () => {
-				// Given a cell that ran sh() in directory D
-				const d = path.join(sandbox.dir(), "gone");
-				await fs.mkdir(d);
-				// When D is deleted and the cell calls sh() again
-				const result = await new EvalTool(sandbox.session({})).execute("call", {
-					language,
-					code: DELETED_CWD[language](d),
-					timeout: 60,
-				});
-				const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
-				// Then the command runs in the session cwd instead of failing
-				const line = text.split("\n").find(entry => entry.startsWith("RESULT "));
-				expect(line && JSON.parse(line.slice("RESULT ".length))).toEqual({ cwd: await fs.realpath(sandbox.dir()) });
-			},
-		);
+		for (const recreate of [false, true]) {
+			it.skipIf(process.platform === "win32" || (language === "py" && !PYTHON_INTEGRATION))(
+				`${language}: runs in the session cwd after the cell's directory was deleted${recreate ? " and recreated at the same path" : ""}`,
+				async () => {
+					// Given a cell that ran sh() in directory D
+					const d = path.join(sandbox.dir(), "gone");
+					await fs.mkdir(d);
+					// When D is deleted (and a new directory made at its path) and the cell calls sh() again
+					const result = await new EvalTool(sandbox.session({})).execute("call", {
+						language,
+						code: DELETED_CWD[language](d, recreate),
+						timeout: 60,
+					});
+					const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+					// Then the command runs in the session cwd, neither failing nor entering the replacement
+					const line = text.split("\n").find(entry => entry.startsWith("RESULT "));
+					expect(line && JSON.parse(line.slice("RESULT ".length))).toEqual({
+						cwd: await fs.realpath(sandbox.dir()),
+					});
+				},
+			);
+		}
 	}
 });
