@@ -6,7 +6,10 @@
  * exits. The root is never auto-backgrounded or minimized. Shell jobs it leaves
  * running are published separately, without changing its exit status. Commands share
  * one persistent shell per agent session (separate from the `bash` tool's):
- * variables and functions carry over, but each command starts in the session cwd.
+ * variables and functions carry over, but each command starts in the kernel's
+ * current directory (`cwd` from the helper), so a cell that ran `os.chdir(A)` or
+ * `process.chdir(A)` runs `sh("git commit ...")` in A, not in the session cwd.
+ * Without a `cwd` from the kernel, the command starts in the session cwd.
  * The session's tool commands run in it too, each reported as a status event
  * under its tool name, and so does `o2ctl` while the session serves it.
  */
@@ -17,6 +20,7 @@ import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec
 import { ToolError } from "../tools/tool-errors";
 import { bashInterception } from "../tools/bash-interceptor";
 import { extractLeadingCdTarget } from "../tools/shell-tokenize";
+import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { recordEvalChange } from "./touch-log";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -69,7 +73,12 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout >= 0))) {
 		throw new ToolError("sh() timeout must be a non-negative number of seconds");
 	}
+	if (args.cwd !== undefined && (typeof args.cwd !== "string" || !path.isAbsolute(args.cwd))) {
+		throw new ToolError("sh() cwd must be an absolute path");
+	}
 	const { session, signal } = options;
+	// The kernel's current directory: what a child process of the cell would inherit.
+	const cwd = args.cwd ?? session.cwd;
 	const maxTimeout = cfgToolsMaxTimeout.get(session.settings);
 	validateShellJobTimeout(session, timeout, maxTimeout);
 	const toolCallId = `sh-${crypto.randomUUID()}`;
@@ -130,7 +139,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
 	const result = await executeBash(command, {
-		cwd: session.cwd,
+		cwd,
 		env: {
 			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
@@ -140,7 +149,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		backgroundJobs: shellJobLaunch(session, {
 			toolCallId: options.parentToolCallId ?? toolCallId,
 			sessionId,
-			cwd: session.cwd,
+			cwd,
 			seconds: timeout,
 			maxTimeout,
 			deadline,

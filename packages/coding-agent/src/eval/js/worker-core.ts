@@ -422,6 +422,23 @@ export class WorkerCore {
 		}
 	}
 
+	/**
+	 * `sh()` runs where a child process of the cell would: the subprocess's real cwd, which
+	 * `process.chdir` in the cell moves. Only the subprocess (the one mode with `chdir`) owns
+	 * its cwd; a Worker thread's `process.cwd()` is the host's, so the host's session cwd applies.
+	 */
+	#withShellCwd(name: string, args: unknown): unknown {
+		if (name !== "__shell__" || this.#options.mode !== "isolated" || !this.#options.chdir || !isRecord(args)) {
+			return args;
+		}
+		try {
+			return { ...args, cwd: process.cwd() };
+		} catch {
+			// The current directory was deleted: the host runs the command in the session cwd.
+			return args;
+		}
+	}
+
 	async #callTool(active: ActiveRun, name: string, args: unknown, signal?: AbortSignal): Promise<unknown> {
 		const id = `tc-${active.runId}-${crypto.randomUUID()}`;
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
@@ -440,7 +457,13 @@ export class WorkerCore {
 		};
 		signal?.addEventListener("abort", cancel, { once: true });
 		try {
-			this.#transport.send({ type: "tool-call", id, runId: active.runId, name, args });
+			this.#transport.send({
+				type: "tool-call",
+				id,
+				runId: active.runId,
+				name,
+				args: this.#withShellCwd(name, args),
+			});
 		} catch (error) {
 			// Non-serializable args (DataCloneError from postMessage / IPC send).
 			// No reply will ever arrive; fail this call instead of stranding a
