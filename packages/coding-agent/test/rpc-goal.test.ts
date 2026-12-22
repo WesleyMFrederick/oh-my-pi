@@ -580,6 +580,26 @@ describe("RPC goal command", () => {
 		expect(toolsOf(await rpc.getState())).not.toContain("goal");
 	}, 30_000);
 
+	// Failure guarded: a kickoff queued behind a running turn lands on the user queue as a typed user message.
+	for (const streamingBehavior of ["followUp", "steer"] as const) {
+		test(`/guided-goal sent with ${streamingBehavior} during a turn queues the kickoff as a hidden follow-up`, async () => {
+			const rpc = await start({ continuation: false, script: "slow" });
+			using stalled = nextEvent(rpc, event => event.type === "message_end" && event.message?.role === "user");
+			await rpc.prompt("first, stalls");
+			await withTimeout(stalled.promise, 10_000, "First run's model call never started");
+
+			await rpc.prompt("/guided-goal tighten tests", undefined, streamingBehavior);
+			await untilSettled(rpc, "Queued kickoff turn", () => rpc.promptAndWait("/goaltest-release"));
+
+			expect(await userTexts(rpc)).toEqual(["first, stalls"]);
+			const kickoff = (await rpc.getMessages()).find(message => message.role === "developer");
+			expect(kickoff).toMatchObject({ role: "developer", synthetic: true });
+			const kickoffText = JSON.stringify(kickoff?.content);
+			expect(kickoffText).toContain("<rough-goal>");
+			expect(kickoffText).toContain("tighten tests");
+		}, 30_000);
+	}
+
 	test("a goal set by hand after /guided-goal gives back the interview's tool when dropped", async () => {
 		const rpc = await start({ continuation: false, script: "idle" });
 		const toolsBefore = toolsOf(await rpc.getState());

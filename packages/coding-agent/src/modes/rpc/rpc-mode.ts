@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
@@ -2529,24 +2529,45 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (!(await isCurrent()) || session.sessionManager.getSessionId() !== transcriptId || !ticket) {
 					return "cancelled";
 				}
+				// A hidden kickoff (`/guided-goal`) the host lets queue behind a running turn goes on the follow-up
+				// queue as a hidden message, as in the TUI: the session's own queue paths would post it as the user's.
+				const queueHidden = synthetic && command.type === "prompt" && command.streamingBehavior !== undefined;
 				await watchAndReportPromptResult({
 					ticket,
 					// A loop waiting for its prompt takes this one only once it reaches the agent:
 					// a prompt an extension or custom command handles locally is never repeated.
 					startPrompt: onPromptAdmitted =>
-						loopController.capture(text, (onPromptReachedAgent, giveBack) =>
-							session.prompt(text, {
-								images,
-								typedText,
-								...(synthetic ? { synthetic: true } : {}),
-								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
-								onPromptAdmitted,
-								onPromptReachedAgent,
-								// A queued prompt the host takes back is no longer the loop prompt.
-								onPromptQueued: queued => promptResults.queued(ticket, queued, giveBack),
-								throwOnDrop: true,
-							}),
-						),
+						loopController.capture(text, async (onPromptReachedAgent, giveBack) => {
+							// A queued prompt the host takes back is no longer the loop prompt.
+							const onPromptQueued = (queued: readonly AgentMessage[]) =>
+								promptResults.queued(ticket, queued, giveBack);
+							const queueHiddenFollowUp = async () => {
+								await session.followUp(text, images, { synthetic: true, onPromptQueued });
+								onPromptReachedAgent();
+								onPromptAdmitted();
+								return true;
+							};
+							if (queueHidden && session.isStreaming) return await queueHiddenFollowUp();
+							try {
+								return await session.prompt(text, {
+									images,
+									typedText,
+									...(synthetic ? { synthetic: true } : {}),
+									// Without a streamingBehavior a run that starts meanwhile refuses the prompt
+									// (AgentBusyError) instead of queueing it as the user's.
+									...(command.type === "prompt" && !queueHidden
+										? { streamingBehavior: command.streamingBehavior }
+										: {}),
+									onPromptAdmitted,
+									onPromptReachedAgent,
+									onPromptQueued,
+									throwOnDrop: true,
+								});
+							} catch (error) {
+								if (!queueHidden || !(error instanceof AgentBusyError)) throw error;
+								return await queueHiddenFollowUp();
+							}
+						}),
 					results: promptResults,
 					onError: onPromptError(command.id, command.type),
 					extensionUserMessageTracker,
