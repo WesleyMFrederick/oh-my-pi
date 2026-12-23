@@ -291,6 +291,7 @@
 - `/guided-goal`, `/goal`, a resumed goal and RPC goal mode now make the `goal` tool callable right away, even mid-conversation on a model whose prompt cache is warm. Before, the interview could not finish with `goal create` until the next context refresh ([#23504](https://github.com/can1357/oh-my-pi/issues/23504)).
 - Cancelling a tool call while a shared language server is still starting no longer breaks that server for the rest of the session. Before, every later LSP call failed with the original "The operation was aborted." and `rename_file` moved files without rewriting their imports ([#23558](https://github.com/can1357/oh-my-pi/issues/23558)).
 
+- Fixed eval `sh()` ignoring `os.chdir` (Python) and `process.chdir` (JS): a command now starts in the cell's current directory, as a child process would, instead of always in the session cwd. Before, a cell that changed into another worktree and ran `sh("git add -A && git commit && git push")` committed and pushed in the session's own checkout.
 ## [19.8.4] - 2026-12-19
 
 ### Changed

@@ -162,11 +162,16 @@ if "__omp_prelude_loaded__" not in globals():
         """Run ``command`` on the embedded bash engine and return its output.
 
         The host side lives in ``eval/shell-bridge.ts``. Raises ShellError on a
-        non-zero exit or timeout.
+        non-zero exit or timeout. Runs in the kernel's current directory, so
+        ``os.chdir(path)`` earlier in the cell applies, as for ``subprocess``.
         """
         if not isinstance(command, str):
             raise TypeError(f"sh() expects a command string (got {type(command).__name__})")
         args = {"command": command}
+        try:
+            args["cwd"] = os.getcwd()
+        except FileNotFoundError:
+            pass  # The current directory was deleted: the host runs it in the session cwd.
         if timeout is not None:
             args["timeout"] = timeout
         result = _bridge_call("__shell__", args)
