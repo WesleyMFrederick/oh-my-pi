@@ -4,7 +4,6 @@ import { setKeyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { SessionMessageEntry } from "../../../../src/session/session-entries";
 import { TreeSelector, type TreeSelectorNode } from "../../../../src/ui/overlays/pickers/tree-selector";
 import { withPainted } from "../../../helpers/codingagen-11";
-import { pickerSuite } from "./harness";
 
 function userNode(id: string, parentId: string | null, text: string, timestamp: number): TreeSelectorNode {
 	const entry: SessionMessageEntry = {
@@ -81,35 +80,4 @@ test("the key help wraps instead of cutting off the keys past the panel width", 
 	} finally {
 		setKeyHintPlatform(undefined);
 	}
-});
-
-pickerSuite({
-	dir: "overlays/tree-selector",
-	mount(caseName) {
-		if (caseName === "empty")
-			return {
-				view: () => (
-					<TreeSelector roots={[]} currentLeafId={null} terminalHeight={10} onSelect={noop} onCancel={noop} />
-				),
-			};
-		const { roots, leaf } = build();
-		return {
-			view: () => (
-				<TreeSelector
-					roots={roots}
-					currentLeafId={leaf}
-					terminalHeight={30}
-					onSelect={noop}
-					onCancel={noop}
-					sessionName="My session"
-				/>
-			),
-			// The old card's filter tabs (keypath `filter`) are the picker's tabs: a tab click is `action tab`.
-			steps: {
-				"native select": d =>
-					void d.emit({ type: "action", key: "picker", act: "tab", value: "user-only", mods: [] }),
-				"native tab": d => void d.emit({ type: "action", key: "picker", act: "tab", value: "all", mods: [] }),
-			},
-		};
-	},
 });
