@@ -30,6 +30,7 @@ import { buildAtomHovercard } from "../atom-hovercard";
 import { magicKeywordRanges } from "../../../session/magic-keywords";
 import type { GlowingKeyword } from "../../composer/magic-keywords";
 import type { FleetView } from "../../fleet/types";
+import "../../styles/messages/user";
 import { cardExpansion } from "../expansion";
 import { attachmentLinks } from "../image-links";
 import { ImageNode, type ImagePart } from "./image";
