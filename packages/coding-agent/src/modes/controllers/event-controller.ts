@@ -3754,9 +3754,7 @@ export class EventController {
 	async #handleRetryFallbackApplied(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>,
 	): Promise<void> {
-		// The host terminal also names the classified cause after the target model.
-		const cause = `${event.cause.kind}${event.cause.code ? ` (${event.cause.code})` : ""}`;
-		this.ctx.showWarning(describeFallbackApplied({ ...event, to: `${event.to}: ${cause}` }));
+		this.ctx.showWarning(describeFallbackApplied(event));
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

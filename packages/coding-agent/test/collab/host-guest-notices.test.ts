@@ -47,6 +47,14 @@ it("tells every guest what the host terminal says when a retry fallback switches
 		reason: "Request failed: 503 overloaded\n\u001b[31mtry later\u001b[0m",
 	});
 	emit({ type: "retry_fallback_succeeded", model: "openai/gpt-4o", role: "default" });
+	emit({
+		type: "retry_fallback_applied",
+		from: "openai/gpt-4o",
+		to: "google/gemini-2.5-pro",
+		role: "default",
+		cause: { origin: "provider", kind: "quota", code: "quota_exceeded" },
+		trigger: "turn",
+	});
 	// A guest gets frames in the order they were sent: once this one is there, anything sent for the events above is.
 	ctx.session.emitNotice("info", "end of the fallback events", "test");
 	await waitFor(() => closed(phone.frames) && closed(laptop.frames), "a guest did not get the closing notice");
@@ -55,9 +63,15 @@ it("tells every guest what the host terminal says when a retry fallback switches
 	const warning = {
 		type: "notice",
 		level: "warning",
-		message: "Fallback: anthropic/claude-sonnet-4-5 -> openai/gpt-4o\nRequest failed: 503 overloaded try later",
+		message:
+			"Fallback: anthropic/claude-sonnet-4-5 -> openai/gpt-4o: overloaded\nRequest failed: 503 overloaded try later",
 	} as const;
-	expect(fallbackNotices(phone.frames)).toStrictEqual([warning]);
-	expect(fallbackNotices(laptop.frames)).toStrictEqual([warning]);
+	const warningWithCode = {
+		type: "notice",
+		level: "warning",
+		message: "Fallback: openai/gpt-4o -> google/gemini-2.5-pro: quota (quota_exceeded)",
+	} as const;
+	expect(fallbackNotices(phone.frames)).toStrictEqual([warning, warningWithCode]);
+	expect(fallbackNotices(laptop.frames)).toStrictEqual([warning, warningWithCode]);
 	expect(seen.notices.filter(notice => notice.includes("Fallback"))).toEqual([]);
 }, 20_000);
