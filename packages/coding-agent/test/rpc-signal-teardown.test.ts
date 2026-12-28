@@ -14,6 +14,7 @@ const SRC = path.join(import.meta.dir, "..", "src");
 const TEARDOWN_BUDGET_MS = 1_500;
 
 function isAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -129,7 +130,9 @@ export default function (pi) {
 				stealth: { browserSession: null, override: null },
 			},
 		});
-		fs.writeFileSync(${JSON.stringify(pidFile)}, String(browser.pid));
+		const pidTmp = ${JSON.stringify(`${pidFile}.tmp`)};
+		fs.writeFileSync(pidTmp, String(browser.pid));
+		fs.renameSync(pidTmp, ${JSON.stringify(pidFile)});
 	});
 }
 `;
@@ -193,8 +196,19 @@ describe("RPC teardown of a launched browser", () => {
 			const stderr = new Response(child.stderr).text();
 			let browserPid: number | undefined;
 			try {
-				await waitFor(() => Bun.file(pidFile).exists(), 30_000, "fixture browser to start");
-				browserPid = Number(await Bun.file(pidFile).text());
+				await waitFor(
+					async () => {
+						const raw = await Bun.file(pidFile)
+							.text()
+							.catch(() => "");
+						const parsed = Number(raw.trim());
+						return Number.isInteger(parsed) && parsed > 0;
+					},
+					30_000,
+					"fixture browser to start",
+				);
+				browserPid = Number((await Bun.file(pidFile).text()).trim());
+				expect(Number.isInteger(browserPid) && browserPid > 0).toBe(true);
 				expect(isAlive(browserPid)).toBe(true);
 				// Startup is still running when the extension's session_start writes the pid file (extension init,
 				// model refresh, command discovery); a signal sent then queues behind that work and the measured
@@ -219,7 +233,9 @@ describe("RPC teardown of a launched browser", () => {
 				expect(leftover.filter(name => name.endsWith(".json"))).toEqual([]);
 			} finally {
 				// Only processes this test started are signalled.
-				if (browserPid !== undefined && isAlive(browserPid)) process.kill(browserPid, "SIGKILL");
+				if (browserPid !== undefined && Number.isInteger(browserPid) && browserPid > 0 && isAlive(browserPid)) {
+					process.kill(browserPid, "SIGKILL");
+				}
 				child.kill("SIGKILL");
 				// A startup timeout leaves `browserPid` unset while the child may still write the pid file later;
 				// killing the child would then orphan the SIGTERM-ignoring fixture. Signal the pid in the file only
