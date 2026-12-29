@@ -11,8 +11,8 @@
  */
 import * as os from "node:os";
 import {
-	detectMacOSAppearance,
 	enableConsoleVtInput,
+	MacAppearanceObserver,
 	MacOSAppearance,
 	restoreConsoleInputMode,
 	startConsoleInputReader,
@@ -125,30 +125,14 @@ export interface MacAppearanceWatcher {
  */
 export type MacAppearanceWatcherFactory = (report: (appearance: "dark" | "light") => void) => MacAppearanceWatcher;
 
-/** The native `MacAppearanceObserver`'s own polling interval. */
-const MAC_APPEARANCE_POLL_MS = 2_000;
-
-/**
- * Polls here instead of running `MacAppearanceObserver`: its `stop()` joins a
- * thread, and a stop sent before that thread enters its run loop is lost, so
- * stopping right after starting blocked the main thread forever. Nothing is
- * slower for it: macOS delivers the theme notification to the main run loop
- * only, so the observer's background thread finds changes by the same poll.
- */
-const watchMacAppearance: MacAppearanceWatcherFactory = report => {
-	let last: MacOSAppearance | null = null;
-	const poll = (): void => {
-		const appearance = detectMacOSAppearance();
-		if (appearance === null || appearance === last) return;
-		last = appearance;
+const watchMacAppearance: MacAppearanceWatcherFactory = report =>
+	MacAppearanceObserver.start((error, appearance) => {
+		if (error) {
+			logger.debug("macOS appearance observer failed", { error: error.message });
+			return;
+		}
 		report(appearance === MacOSAppearance.Dark ? "dark" : "light");
-	};
-	poll();
-	const timer = setInterval(poll, MAC_APPEARANCE_POLL_MS);
-	// Watching the theme is no reason to keep the process alive.
-	timer.unref();
-	return { stop: () => clearInterval(timer) };
-};
+	});
 
 /** Turns on VT input on a native Windows console; returns the previous mode to restore. */
 export interface ConsoleMode {
@@ -239,9 +223,9 @@ const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 /** Mode 2031 notifications coalesce into one OSC 11 re-query. */
 const SCHEME_DEBOUNCE_MS = 100;
 /**
- * Bounded re-queries after a macOS appearance change: the watcher can see it
- * at the same moment as Terminal.app's profile switch, so the first OSC 11
- * reply can still describe the old background.
+ * Bounded re-queries after the macOS appearance notification: it reaches the
+ * observer and Terminal.app's profile switch at the same moment, so the first
+ * OSC 11 reply can still describe the old background.
  */
 const MACOS_APPEARANCE_REPROBE_DELAYS_MS = [25, 50, 100, 250, 500, 1000] as const;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
@@ -1217,9 +1201,9 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	/**
 	 * macOS terminals without Mode 2031 notifications (Terminal.app) cannot
-	 * tell us the system appearance changed. Watch the system setting and
+	 * tell us the system appearance changed. Watch the native notification and
 	 * re-query the background (OSC 11), with a bounded retry burst: the
-	 * setting and Terminal.app's profile switch change together, so the
+	 * notification and Terminal.app's profile switch arrive together, so the
 	 * first reply can still describe the old background.
 	 */
 	#startMacAppearanceFallback(): void {
