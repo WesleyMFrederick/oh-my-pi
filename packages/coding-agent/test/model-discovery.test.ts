@@ -807,8 +807,8 @@ describe("ModelRegistry runtime discovery", () => {
 				[`${CODEX_MODELS}*`]: {
 					models: [
 						{
-							slug: "gpt-6.1-sol",
-							display_name: "gpt-6.1-sol",
+							slug: "gpt-6.2-sol",
+							display_name: "gpt-6.2-sol",
 							context_window: 272_000,
 							supported_in_api: true,
 							input_modalities: ["text"],
@@ -860,7 +860,7 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(warn.mock.calls.map(([message]) => message)).toContain("Discovery account coverage check failed");
 
 			broken = false;
-			expect(registry.find("openai-codex", "gpt-6.1-sol")?.accountAccess).toHaveProperty("acct-first");
+			expect(registry.find("openai-codex", "gpt-6.2-sol")?.accountAccess).toHaveProperty("acct-first");
 		});
 
 		test("a disposed registry no longer discovers models for added accounts", async () => {
@@ -878,7 +878,7 @@ describe("ModelRegistry runtime discovery", () => {
 			await live.refreshProvider("openai-codex", "online");
 			const discovered = Promise.withResolvers<void>();
 			const follower = live.subscribeMirror(() => {
-				if (live.find("openai-codex", "gpt-6.1-sol")?.accountAccess?.["acct-second"]) discovered.resolve();
+				if (live.find("openai-codex", "gpt-6.2-sol")?.accountAccess?.["acct-second"]) discovered.resolve();
 			});
 
 			registry.dispose();
