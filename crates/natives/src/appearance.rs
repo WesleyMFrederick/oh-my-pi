@@ -35,6 +35,7 @@ mod platform {
 	use std::{
 		ffi::{CStr, CString, c_char, c_void},
 		ptr,
+		sync::Arc,
 		thread::{self, JoinHandle},
 	};
 
@@ -83,7 +84,6 @@ mod platform {
 			buf_size: CFIndex,
 			encoding: u32,
 		) -> bool;
-		fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
 		fn CFRelease(cf: CFTypeRef);
 		fn CFGetTypeID(cf: CFTypeRef) -> u64;
 		fn CFStringGetTypeID() -> u64;
@@ -199,26 +199,15 @@ mod platform {
 
 	// -- Observer -----------------------------------------------------------
 
-	/// Retained handle to a `CFRunLoop` — `Send + Sync` for cross-thread stop.
-	///
-	/// Owns one reference, so the pointer stays valid even after the run loop's
-	/// thread has exited.
+	/// Opaque handle to a `CFRunLoop` — `Send + Sync` for cross-thread stop.
 	struct SendableRunLoop(CFRunLoopRef);
-	// SAFETY: `CFRunLoopAddTimer` and `CFRelease` are thread-safe, and this
-	// wrapper only uses the pointer for those calls from another thread.
+	// SAFETY: `CFRunLoopStop` is documented thread-safe, and this wrapper only
+	// exposes the pointer for stopping the run loop from another thread.
 	unsafe impl Send for SendableRunLoop {}
 	// SAFETY: Shared access is limited to passing the pointer to
-	// `CFRunLoopAddTimer`, which does not require exclusive ownership of the
-	// run loop object.
+	// `CFRunLoopStop`, which does not require exclusive ownership of the run
+	// loop object.
 	unsafe impl Sync for SendableRunLoop {}
-
-	impl Drop for SendableRunLoop {
-		fn drop(&mut self) {
-			// SAFETY: `self.0` holds the reference taken by `CFRetain` in
-			// `ObserverInner::start`, and it is released exactly once here.
-			unsafe { CFRelease(self.0) }
-		}
-	}
 
 	/// Shared context for the notification callback and the poll timer.
 	struct CallbackCtx {
@@ -283,32 +272,22 @@ mod platform {
 		ctx.report_if_changed();
 	}
 
-	/// One-shot timer callback queued by `ObserverInner::stop`.
-	///
-	/// Runs inside the observer thread's active `CFRunLoopRun`, so the stop
-	/// cannot be lost the way a `CFRunLoopStop` sent before the loop runs is.
-	///
-	/// # Safety
-	///
-	/// Must only be called by CoreFoundation as a run loop timer callout.
-	unsafe extern "C" fn on_stop(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
-		// SAFETY: The current thread is the observer thread, whose run loop is
-		// live because it is running this callout.
-		unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) }
-	}
-
 	/// Polling interval in seconds for the fallback timer.
 	const POLL_INTERVAL_SECS: f64 = 2.0;
 
-	/// Internal state for an observer; `None` once stopped.
+	/// Internal state for a running observer.
 	pub struct ObserverInner {
-		running: Option<(SendableRunLoop, JoinHandle<()>)>,
+		run_loop: Arc<Mutex<Option<SendableRunLoop>>>,
+		thread:   Option<JoinHandle<()>>,
 	}
 
 	impl ObserverInner {
 		pub fn start(tsfn: ThreadsafeFunction<MacOSAppearance>) -> Self {
-			// Hands the background thread's retained `CFRunLoopRef` back to us.
-			let (tx, rx) = flume::bounded::<SendableRunLoop>(1);
+			let run_loop: Arc<Mutex<Option<SendableRunLoop>>> = Arc::new(Mutex::new(None));
+			let rl_clone = run_loop.clone();
+
+			// Signal that the background thread has stored its `CFRunLoopRef`.
+			let (tx, rx) = flume::bounded::<()>(1);
 
 			let handle = thread::spawn(move || {
 				// SAFETY: All CoreFoundation objects created or copied here are
@@ -319,7 +298,8 @@ mod platform {
 				// exactly once.
 				unsafe {
 					let rl = CFRunLoopGetCurrent();
-					let _ = tx.send(SendableRunLoop(CFRetain(rl)));
+					*rl_clone.lock() = Some(SendableRunLoop(rl));
+					let _ = tx.send(());
 
 					let ctx = Box::new(CallbackCtx { tsfn, last: Mutex::new(None) });
 					let ctx_ptr = Box::into_raw(ctx);
@@ -370,8 +350,7 @@ mod platform {
 					// Report initial appearance immediately.
 					(*ctx_ptr).report_if_changed();
 
-					// Block until the timer queued by `stop()` fires `on_stop`. If
-					// it was queued before this point, it fires on the first pass.
+					// Block until `CFRunLoopStop()` is called from `stop()`.
 					CFRunLoopRun();
 
 					// -- Cleanup ---------------------------------------------
@@ -382,36 +361,28 @@ mod platform {
 				}
 			});
 
-			// Wait for the run loop pointer before returning, so `stop()` always
-			// has a run loop to queue its timer on. The loop may not be running
-			// yet; `stop()` does not need it to be.
-			let run_loop = rx
-				.recv()
-				.expect("observer startup channel stays alive until run loop is sent");
+			// Wait until the background thread stores its run loop pointer before
+			// returning, so `stop()` can always reach a live run loop when the
+			// observer exists.
+			rx.recv()
+				.expect("observer startup channel stays alive until run loop is stored");
 
-			Self { running: Some((run_loop, handle)) }
+			Self { run_loop, thread: Some(handle) }
 		}
 
 		pub fn stop(&mut self) {
-			let Some((run_loop, thread)) = self.running.take() else {
-				return;
-			};
-			// Queue the stop as a timer instead of calling `CFRunLoopStop` here:
-			// the observer thread may not have entered `CFRunLoopRun` yet, and a
-			// stop sent before then is lost. A queued timer stays on the run loop
-			// until it runs. Fire date 0 is in the past, so it is due at once.
-			//
-			// SAFETY: `run_loop` holds a reference to the observer thread's run
-			// loop until after the join, and adding a timer from another thread is
-			// thread-safe. The run loop retains the timer, so our reference is
-			// released right away. `on_stop` ignores its null context.
-			unsafe {
-				let timer = CFRunLoopTimerCreate(ptr::null(), 0.0, 0.0, 0, 0, on_stop, ptr::null());
-				CFRunLoopAddTimer(run_loop.0, timer, kCFRunLoopDefaultMode);
-				CFRelease(timer);
+			let rl = self.run_loop.lock().take();
+			if let Some(rl) = rl {
+				// SAFETY: `rl.0` came from `CFRunLoopGetCurrent` on the observer
+				// thread and is only used here to stop that run loop, which
+				// Apple documents as thread-safe.
+				unsafe {
+					CFRunLoopStop(rl.0);
+				}
 			}
-			let _ = thread.join();
-			drop(run_loop);
+			if let Some(t) = self.thread.take() {
+				let _ = t.join();
+			}
 		}
 	}
 
