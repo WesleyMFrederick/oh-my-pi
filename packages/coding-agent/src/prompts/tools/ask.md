@@ -12,7 +12,6 @@ Use Ask only when the likely improvement from the user’s answer exceeds the co
 - After the user answers, act on the decision and show the result.
 </decision>
 
-<instruction>
 - `html`: one <form> of plain semantic HTML, rendered natively in the user's terminal.
   - NEVER <script>, <style>, style=, or buttons (<button>, type="submit"): the UI supplies Submit and Cancel.
 - Every control needs a name; the submitted form data arrives as JSON `{"name": value}`.
@@ -38,31 +37,13 @@ Use Ask only when the likely improvement from the user’s answer exceeds the co
   - Answers: `true`/`false` per card name; skipped cards omitted; notes listed apart, each under its card's verdict.
   - `<booldeck yes="Fix" no="Ignore">` relabels both sides.
   - A form with <booldeck> holds only cards: no other controls.
-- Example, a choice with context and a number:
-```html
-<form>
-  <p>Sessions live in memory and are lost on restart.</p>
-  <fieldset>
-    <legend>Session store</legend>
-    <label><input type="radio" name="store" value="sqlite" checked> SQLite: one file, no new service</label>
-    <label><input type="radio" name="store" value="redis"> Redis: shared across instances, needs ops</label>
-  </fieldset>
-  <label>Session lifetime (days) <input type="number" name="ttl_days" value="30" min="1"></label>
-</form>
-```
 - Example, a deck:
 ```html
 <form>
   <p>Which findings should I fix?</p>
   <booldeck yes="Fix" no="Ignore">
-    <card name="n_plus_one">
-      <pre class="mermaid">flowchart LR
-  orders --> q1
-  orders --> q2</pre>
-      <p>N+1 queries in /orders</p>
-    </card>
+    <card name="n_plus_one"><p>N+1 queries in /orders</p></card>
     <card name="stale_badge"><img src="shots/badge.png" alt="Badge after logout"><p>Badge count lags after logout</p></card>
   </booldeck>
 </form>
 ```
-</instruction>
