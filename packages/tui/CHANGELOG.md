@@ -7,6 +7,18 @@
 - iTerm2 Bell notifications now send an OSC 9 text banner terminated with `ESC \`, followed by one separate BEL for the profile's selected sound, in a single write. tmux wraps only the OSC; Zellij receives one BEL. OSC 9 title/body/string controls are sanitized, existing suppression and multiplexer routing remain in place, and no iTerm settings are changed.
 
 ## [19.0.0] - 2026-11-18
+## [19.9.1] - 2026-12-30
+
+### Fixed
+
+- Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+
+## [19.9.0] - 2026-12-29
+
+### Fixed
+
+- Fixed an issue where opening a subagent transcript from a long Tern session hid the first messages and prevented scrolling back to them.
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed
